@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer Shield / Trailing Guard -->
+    <path
+        android:fillColor="#1A2D27"
+        android:strokeColor="#00E676"
+        android:strokeWidth="2.5"
+        android:strokeLineJoin="round"
+        android:pathData="M54,26 L76,34 C76,56 66,72 54,82 C42,72 32,56 32,34 Z" />
+    <!-- Candlestick Bars & Trending Path -->
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M43,56 L47,56 L47,68 L43,68 Z" />
+    <path
+        android:strokeColor="#00E676"
+        android:strokeWidth="1.5"
+        android:pathData="M45,52 L45,72" />
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M52,46 L56,46 L56,62 L52,62 Z" />
+    <path
+        android:strokeColor="#00E676"
+        android:strokeWidth="1.5"
+        android:pathData="M54,42 L54,66" />
+    <path
+        android:fillColor="#00E676"
+        android:pathData="M61,38 L65,38 L65,54 L61,54 Z" />
+    <path
+        android:strokeColor="#00E676"
+        android:strokeWidth="1.5"
+        android:pathData="M63,34 L63,58" />
+    <!-- Upward Trend Line with Arrow Head -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M40,66 L50,56 L57,60 L68,44" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M64,43 L70,43 L70,49 Z" />
+</vector>

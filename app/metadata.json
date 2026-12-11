@@ -1,0 +1,6 @@
+{
+  "name": "Anu",
+  "description": "CoinDCX Trailing Stop Loss and Open Positions Manager",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
