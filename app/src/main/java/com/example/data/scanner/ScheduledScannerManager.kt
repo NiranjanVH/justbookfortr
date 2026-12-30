@@ -69,6 +69,7 @@ object ScheduledScannerManager {
         val pending = prefs.getPendingTelegramSignals()
 
         _config.value = savedConfig
+        val inBlackout = isCurrentlyInBlackout(System.currentTimeMillis(), savedConfig.blackoutWindows)
         _status.value = ScheduledScanStatus(
             isRunning = false,
             pendingSignals = pending,
@@ -76,6 +77,7 @@ object ScheduledScannerManager {
             lastRunDateIst = prefs.lastScheduledRunDateIst,
             lastTelegramSentTimeIst = prefs.lastTelegramSentTimeIst,
             nextScheduledTimeIst = nextScheduleLabel(savedConfig, prefs),
+            isInBlackoutNow = inBlackout,
             statusMessage = prefs.lastScheduledStatusMessage
         )
         isInitialized = true
@@ -161,35 +163,123 @@ object ScheduledScannerManager {
 
         prefs.saveScheduledScanConfig(sanitized)
         _config.value = sanitized
+        val inBlackout = isCurrentlyInBlackout(System.currentTimeMillis(), sanitized.blackoutWindows)
         _status.update {
             it.copy(
-                nextScheduledTimeIst = nextScheduleLabel(sanitized, prefs)
+                nextScheduledTimeIst = nextScheduleLabel(sanitized, prefs),
+                isInBlackoutNow = inBlackout
             )
         }
-        if (prefs.isBackgroundServiceEnabled) {
+        if (prefs.isBackgroundServiceEnabled && sanitized.autoScan15mEnabled) {
             scheduleDailyAlarm(appContext)
-            if (triggerImmediateIntervalCheck) {
-                BackgroundScanJobService.scheduleImmediateCheck(appContext)
-            }
         } else {
             cancelDailyAlarm(appContext)
         }
     }
 
+    // =========================================================================
+    // FIXED 15m + 2m CLOCK-ALIGNED SCHEDULE (:02, :17, :32, :47 IST)
+    // Example: 01:15 15m close -> 01:16 1m close -> fires at 01:17:00 IST
+    // =========================================================================
+
+    fun computeLatest15mPlus2SlotEpoch(referenceEpochMs: Long): Long {
+        val cal = Calendar.getInstance(istTimeZone).apply { timeInMillis = referenceEpochMs }
+        val min = cal.get(Calendar.MINUTE)
+        // Slots inside each hour are :02, :17, :32, :47
+        val slotMin = when {
+            min >= 47 -> 47
+            min >= 32 -> 32
+            min >= 17 -> 17
+            min >= 2 -> 2
+            else -> {
+                cal.add(Calendar.HOUR_OF_DAY, -1)
+                47
+            }
+        }
+        cal.set(Calendar.MINUTE, slotMin)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
+
+    fun isCurrentlyInBlackout(
+        nowEpochMs: Long,
+        blackoutWindows: List<BlackoutWindow>
+    ): Boolean {
+        if (blackoutWindows.isEmpty()) return false
+        val cal = Calendar.getInstance(istTimeZone).apply { timeInMillis = nowEpochMs }
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        val minute = cal.get(Calendar.MINUTE)
+        return BlackoutWindow.isWithinAny(hour, minute, blackoutWindows)
+    }
+
+    fun computeNext15mPlus2TriggerEpoch(
+        afterEpochMs: Long,
+        blackoutWindows: List<BlackoutWindow> = emptyList()
+    ): Long? {
+        val cal = Calendar.getInstance(istTimeZone).apply { timeInMillis = afterEpochMs }
+        val min = cal.get(Calendar.MINUTE)
+        val nextSlotMin = when {
+            min < 2 -> 2
+            min < 17 -> 17
+            min < 32 -> 32
+            min < 47 -> 47
+            else -> {
+                cal.add(Calendar.HOUR_OF_DAY, 1)
+                2
+            }
+        }
+        cal.set(Calendar.MINUTE, nextSlotMin)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        if (cal.timeInMillis <= afterEpochMs) {
+            cal.add(Calendar.MINUTE, 15)
+        }
+
+        // Skip any slot whose IST time falls inside an enabled blackout window (search up to 24h = 96 slots)
+        for (attempt in 0 until 96) {
+            val h = cal.get(Calendar.HOUR_OF_DAY)
+            val m = cal.get(Calendar.MINUTE)
+            if (!BlackoutWindow.isWithinAny(h, m, blackoutWindows)) {
+                return cal.timeInMillis
+            }
+            cal.add(Calendar.MINUTE, 15)
+        }
+        return null
+    }
+
+    fun is15mPlus2SlotDue(
+        nowEpochMs: Long,
+        lastSlotEpochMs: Long,
+        blackoutWindows: List<BlackoutWindow>,
+        isFromAlarm: Boolean = false
+    ): Boolean {
+        val alarmJitterMs = if (isFromAlarm) 15_000L else 0L
+        val activeSlot = computeLatest15mPlus2SlotEpoch(nowEpochMs + alarmJitterMs)
+        val cal = Calendar.getInstance(istTimeZone).apply { timeInMillis = activeSlot }
+        if (BlackoutWindow.isWithinAny(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), blackoutWindows)) {
+            return false
+        }
+        // Only trigger within 4 minutes of the :02/:17/:32/:47 mark so stale catch-ups don't fire late
+        val graceMs = 4 * 60_000L
+        val withinWindow = nowEpochMs >= (activeSlot - alarmJitterMs) && nowEpochMs <= (activeSlot + graceMs)
+        if (!withinWindow) return false
+        return lastSlotEpochMs < (activeSlot - 20_000L)
+    }
+
     private fun nextScheduleLabel(cfg: ScheduledScanConfig, prefs: AppPreferences? = null): String {
-        val enabled = cfg.activeRules
-        if (!cfg.isEnabled || enabled.isEmpty()) return "Disabled"
-        val next = computeNextTriggerRuleAndTime(
-            rules = enabled,
-            nowEpochMs = System.currentTimeMillis(),
-            lastRunEpochLookup = { id -> prefs?.getRuleLastRunEpochMs(id) ?: 0L }
-        ) ?: return "Disabled"
-        val (rule, triggerMs) = next
-        return if (rule.isIntervalMode) {
-            val sdf = SimpleDateFormat("hh:mm a", Locale.US).apply { timeZone = istTimeZone }
-            "${rule.frequencyDisplay} • ${sdf.format(java.util.Date(triggerMs))} IST"
+        if (!cfg.autoScan15mEnabled) return "Off"
+        val nowMs = System.currentTimeMillis()
+        val lastSlot = prefs?.last15mSlotEpochMs ?: 0L
+        val refMs = if (lastSlot > 0L) maxOf(nowMs, lastSlot + 20_000L) else nowMs
+        val nextMs = computeNext15mPlus2TriggerEpoch(refMs, cfg.blackoutWindows)
+            ?: return "Blackout (24h)"
+        val sdf = SimpleDateFormat("hh:mm a", Locale.US).apply { timeZone = istTimeZone }
+        val inBlackout = isCurrentlyInBlackout(nowMs, cfg.blackoutWindows)
+        return if (inBlackout) {
+            "Paused • ${sdf.format(java.util.Date(nextMs))} IST"
         } else {
-            "${rule.formattedTimeIst} (${rule.timeframeDisplay})"
+            "${sdf.format(java.util.Date(nextMs))} IST"
         }
     }
 
@@ -334,19 +424,29 @@ object ScheduledScannerManager {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val enabledRules = cfg.activeRules
-        if (!cfg.isEnabled || enabledRules.isEmpty()) {
+        val nowMs = System.currentTimeMillis()
+        val lastSlot = prefs.last15mSlotEpochMs
+        val refMs = if (lastSlot > 0L) maxOf(nowMs, lastSlot + 20_000L) else nowMs
+        val next15m = if (cfg.autoScan15mEnabled) {
+            computeNext15mPlus2TriggerEpoch(refMs, cfg.blackoutWindows)
+        } else {
+            null
+        }
+        BtcScannerManager.init(appContext)
+        val btcRef15m = if (prefs.btcLast15mSlotEpochMs > 0L) maxOf(nowMs, prefs.btcLast15mSlotEpochMs + 20_000L) else nowMs
+        val btcRef4h = if (prefs.btcLast4hSlotEpochMs > 0L) maxOf(nowMs, prefs.btcLast4hSlotEpochMs + 20_000L) else nowMs
+        val btcRef1d = if (prefs.btcLast1dSlotEpochMs > 0L) maxOf(nowMs, prefs.btcLast1dSlotEpochMs + 20_000L) else nowMs
+        val nextBtc = BtcScannerManager.computeEarliestNextTriggerEpoch(
+            ref15mMs = btcRef15m,
+            ref4hMs = btcRef4h,
+            ref1dMs = btcRef1d,
+            cfg = BtcScannerManager.config.value
+        )
+        val triggerAtMillis = listOfNotNull(next15m, nextBtc).minOrNull() ?: run {
             alarmManager.cancel(pendingIntent)
-            Log.i(TAG, "Scheduled scan disabled or no active rules; alarm cancelled.")
+            Log.i(TAG, "15m V2 & BTC auto-scans disabled (or blacked out); alarm cancelled.")
             return
         }
-
-        val next = computeNextTriggerRuleAndTime(
-            rules = enabledRules,
-            nowEpochMs = System.currentTimeMillis(),
-            lastRunEpochLookup = { id -> prefs.getRuleLastRunEpochMs(id) }
-        ) ?: return
-        val (nextRule, triggerAtMillis) = next
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -371,9 +471,10 @@ object ScheduledScannerManager {
                     pendingIntent
                 )
             }
+            val sdf = SimpleDateFormat("hh:mm a", Locale.US).apply { timeZone = istTimeZone }
             Log.i(
                 TAG,
-                "Armed next alarm for rule '${nextRule.label}' (${nextRule.formattedTimeIst}, ${nextRule.timeframe}) at epoch=$triggerAtMillis"
+                "Armed next 15m+2m V2 alarm at ${sdf.format(java.util.Date(triggerAtMillis))} IST (epoch=$triggerAtMillis)"
             )
         } catch (se: SecurityException) {
             Log.w(TAG, "Exact alarm permission unavailable, falling back to inexact alarm: ${se.message}")
@@ -384,7 +485,7 @@ object ScheduledScannerManager {
             )
             BackgroundScanJobService.schedulePeriodicWatchdog(appContext)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to schedule alarm", e)
+            Log.e(TAG, "Failed to schedule 15m+2m alarm", e)
         }
     }
 
@@ -437,8 +538,7 @@ object ScheduledScannerManager {
     }
 
     /**
-     * Checks whether any schedule rule is currently due and runs it.
-     * Returns true ONLY if due rules encountered a transient failure and should be retried by JobScheduler.
+     * Checks whether the fixed 15m+2m (:02/:17/:32/:47 IST) V2 scan is due and NOT inside a blackout window.
      */
     suspend fun checkAndRunIfDue(context: Context, isFromAlarm: Boolean = false): Boolean {
         init(context)
@@ -449,47 +549,39 @@ object ScheduledScannerManager {
         if (!prefs.isBackgroundServiceEnabled) return false
 
         val cfg = prefs.getScheduledScanConfig()
-        val enabledRules = cfg.activeRules
-        if (!cfg.isEnabled || enabledRules.isEmpty()) return false
-
-        val nowCal = Calendar.getInstance(istTimeZone)
-        val nowMs = nowCal.timeInMillis
-        val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = istTimeZone }
-        val todayIst = dateFmt.format(nowCal.time)
-        val yesterdayCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, -1) }
-        val yesterdayIst = dateFmt.format(yesterdayCal.time)
-        val currentMinutesIst = nowCal.get(Calendar.HOUR_OF_DAY) * 60 + nowCal.get(Calendar.MINUTE)
-
-        val dueRules = enabledRules.filter { rule ->
-            if (rule.isIntervalMode) {
-                isIntervalRuleDue(
-                    rule = rule,
-                    nowEpochMs = nowMs,
-                    lastRunEpochMs = prefs.getRuleLastRunEpochMs(rule.id),
-                    isFromAlarm = isFromAlarm
-                )
-            } else {
-                resolveDueCycleDateIst(
-                    rule = rule,
-                    currentMinutesIst = currentMinutesIst,
-                    todayIst = todayIst,
-                    yesterdayIst = yesterdayIst,
-                    lastRunDateIst = prefs.getRuleLastRunDateIst(rule.id),
-                    isFromAlarm = isFromAlarm
-                ) != null
-            }
+        val nowMs = System.currentTimeMillis()
+        val inBlackout = isCurrentlyInBlackout(nowMs, cfg.blackoutWindows)
+        _status.update {
+            it.copy(
+                isInBlackoutNow = inBlackout,
+                nextScheduledTimeIst = nextScheduleLabel(cfg, prefs)
+            )
         }
 
-        if (dueRules.isNotEmpty()) {
-            val succeeded = executeScheduledScan(
+        if (!cfg.autoScan15mEnabled) return false
+
+        if (is15mPlus2SlotDue(
+                nowEpochMs = nowMs,
+                lastSlotEpochMs = prefs.last15mSlotEpochMs,
+                blackoutWindows = cfg.blackoutWindows,
+                isFromAlarm = isFromAlarm
+            )
+        ) {
+            val succeeded = execute15mV2Scan(
                 context = appContext,
                 isManualTrigger = false,
-                scannerRules = prefs.getScannerConfig(),
-                specificRules = dueRules
+                scannerConfigOverride = prefs.getScannerConfig()
             )
             scheduleDailyAlarm(appContext)
             return !succeeded
         }
+
+        /*
+        // TEMPORARY COMMENT: Previous multi-rule schedule check replaced by fixed 15m+2m IST trigger above.
+        val enabledRules = cfg.activeRules
+        if (!cfg.isEnabled || enabledRules.isEmpty()) return false
+        val dueRules = ...
+        */
         return false
     }
 
@@ -528,263 +620,196 @@ object ScheduledScannerManager {
         return deduped.values.toList()
     }
 
-    suspend fun executeScheduledScan(
+    /**
+     * Executes the fixed 15m V2 scan across the constant multi-select Gain/Lose/Vol universe.
+     * Respects blackout windows when isManualTrigger == false; manual triggers always run immediately.
+     */
+    suspend fun execute15mV2Scan(
         context: Context,
         isManualTrigger: Boolean,
-        scannerRules: ScannerConfig = ScannerConfig(),
-        repositoryOverride: DmiScannerRepository? = null,
-        specificRules: List<ScheduleRule>? = null
+        scannerConfigOverride: ScannerConfig? = null,
+        repositoryOverride: DmiScannerRepository? = null
     ): Boolean = withContext(Dispatchers.IO) {
         init(context)
         val appContext = context.applicationContext
 
         if (!scanMutex.tryLock()) {
-            Log.i(TAG, "Scheduled scan already in progress, skipping duplicate invocation.")
+            Log.i(TAG, "15m V2 scan already in progress, skipping duplicate invocation.")
             return@withContext false
         }
 
         try {
             val prefs = AppPreferences(appContext)
             val cfg = prefs.getScheduledScanConfig()
-            val rulesToRun = (specificRules ?: cfg.activeRules.ifEmpty { cfg.rules })
-
-            if (rulesToRun.isEmpty()) {
-                val msg = "No active schedule rules enabled."
+            val scannerCfg = (scannerConfigOverride ?: prefs.getScannerConfig()).copy(
+                timeframes = listOf(DmiScannerEngine.V2_INTERVAL),
+                requireMultiTimeframeConfluence = false
+            )
+            val nowMs = System.currentTimeMillis()
+            if (!isManualTrigger && isCurrentlyInBlackout(nowMs, cfg.blackoutWindows)) {
+                val msg = "Skipped auto-scan (blackout window active)."
                 prefs.lastScheduledStatusMessage = msg
-                _status.update { it.copy(isRunning = false, statusMessage = msg) }
-                return@withContext false
+                _status.update { it.copy(isRunning = false, isInBlackoutNow = true, statusMessage = msg) }
+                return@withContext true
             }
 
             _config.value = cfg
             val repo = repositoryOverride ?: DmiScannerRepository(appContext)
             val todayIst = DmiSignalSetup.getCurrentIstDate()
-            val nowCal = Calendar.getInstance(istTimeZone)
-            val currentMinutesIst = nowCal.get(Calendar.HOUR_OF_DAY) * 60 + nowCal.get(Calendar.MINUTE)
+            val listSummary = ScanTargetMode.summarize(
+                modes = scannerCfg.effectiveTargetModes,
+                topGainersCount = scannerCfg.topGainersCount,
+                topLosersCount = scannerCfg.topLosersCount,
+                topVolumeCount = scannerCfg.topSymbolsCount
+            )
+            val sourceLabel = if (isManualTrigger) "Manual 15m V2" else "Auto 15m V2 (:02/:17/:32/:47)"
 
-            val allDiscoveredBySymbol = linkedMapOf<String, DmiSignalSetup>()
-            val newQueuedByKey = linkedMapOf<String, QueuedTelegramSignal>()
-            var lastError: String? = null
+            _status.update {
+                it.copy(
+                    isRunning = true,
+                    nextScheduledTimeIst = nextScheduleLabel(cfg, prefs),
+                    statusMessage = "Running $sourceLabel • $listSummary..."
+                )
+            }
 
-            for (rule in rulesToRun) {
-                val slotNumber = cfg.rules.indexOfFirst { it.id == rule.id }.let { if (it >= 0) it + 1 else 1 }
-                val slotSourceLabel = "Slot #$slotNumber: ${rule.label} (${rule.frequencyDisplay})"
-                val primaryTf = rule.timeframe.trim().lowercase(Locale.US).ifBlank { "1d" }
-                val tfs = rule.effectiveTimeframes
-                val isConfluence = rule.requireConfluence && tfs.size >= 2
+            val targetResult = repo.getTargetTickers(scannerCfg)
+            val tickers = targetResult.tickers
+            if (tickers.isEmpty()) {
+                val errMsg = targetResult.errorMessage ?: "Failed to fetch CoinDCX Futures 24h list."
+                prefs.lastScheduledStatusMessage = errMsg
+                _status.update { it.copy(isRunning = false, statusMessage = errMsg) }
+                return@withContext false
+            }
+
+            val overlapNote = buildString {
+                if (targetResult.overlapCount > 0) append(", ${targetResult.overlapCount} overlap")
+                if (targetResult.blockedSkippedCount > 0) append(", ${targetResult.blockedSkippedCount} blocked")
+            }
+
+            val semaphore = Semaphore(4)
+            val discovered = mutableListOf<DmiSignalSetup>()
+            var scannedCount = 0
+
+            for (chunk in tickers.chunked(4)) {
+                val chunkResults = coroutineScope {
+                    chunk.map { ticker ->
+                        async {
+                            semaphore.withPermit {
+                                try {
+                                    repo.scanSymbol(
+                                        symbol = ticker.symbol,
+                                        coinDcxPair = ticker.coinDcxPair,
+                                        timeframes = listOf(DmiScannerEngine.V2_INTERVAL),
+                                        config = scannerCfg,
+                                        dayChangePercent = ticker.priceChangePercent,
+                                        scheduledConfig = cfg
+                                    )
+                                } catch (_: Exception) {
+                                    emptyList()
+                                }
+                            }
+                        }
+                    }.awaitAll().flatten()
+                }
+                scannedCount += chunk.size
+                discovered.addAll(chunkResults.map { it.copy(sourceLabel = sourceLabel) })
                 _status.update {
                     it.copy(
                         isRunning = true,
-                        nextScheduledTimeIst = nextScheduleLabel(cfg, prefs),
-                        statusMessage = "Running Slot #$slotNumber '${rule.label}' (${rule.timeframeDisplay} • EMA ${rule.emaPeriod} • ${rule.targetSummary})..."
+                        statusMessage = "Scanning 15m V2: $scannedCount/${tickers.size} unique$overlapNote • ${discovered.size} signal(s)..."
                     )
-                }
-
-                val ruleTargetModes = rule.effectiveTargetModes
-                val effectiveScanConfig = scannerRules.copy(
-                    scanTargetMode = ruleTargetModes.firstOrNull() ?: rule.targetMode,
-                    scanTargetModes = ruleTargetModes,
-                    topSymbolsCount = rule.topVolumeCount,
-                    topGainersCount = rule.topGainersCount,
-                    topLosersCount = rule.topLosersCount,
-                    timeframes = tfs,
-                    requireMultiTimeframeConfluence = isConfluence
-                )
-
-                val targetResult = repo.getTargetTickers(effectiveScanConfig)
-                val tickers = targetResult.tickers
-
-                if (tickers.isEmpty()) {
-                    lastError = targetResult.errorMessage
-                        ?: "Failed to fetch CoinDCX Futures 24h change list for Slot #$slotNumber (${rule.label})."
-                    continue
-                }
-
-                val targetSignalLimit = cfg.minSignalsToSend.coerceIn(1, 50)
-                val semaphore = Semaphore(4)
-                val ruleFoundBySymbol = linkedMapOf<String, DmiSignalSetup>()
-                var scannedCount = 0
-
-                for (chunk in tickers.chunked(4)) {
-                    if (ruleFoundBySymbol.size >= targetSignalLimit) break
-                    val chunkResults = coroutineScope {
-                        chunk.map { ticker ->
-                            async {
-                                semaphore.withPermit {
-                                    try {
-                                        repo.scanSymbol(
-                                            symbol = ticker.symbol,
-                                            coinDcxPair = ticker.coinDcxPair,
-                                            timeframes = tfs,
-                                            config = effectiveScanConfig,
-                                            dayChangePercent = ticker.priceChangePercent,
-                                            scheduledConfig = cfg,
-                                            ruleOverride = rule,
-                                            includePrimaryTimeframe = if (isConfluence) primaryTf else null
-                                        )
-                                    } catch (_: Exception) {
-                                        emptyList()
-                                    }
-                                }
-                            }
-                        }.awaitAll().flatten()
-                    }
-                    scannedCount += chunk.size
-                    mergeSignalsPreferringConfluence(
-                        targetBySymbol = ruleFoundBySymbol,
-                        candidates = chunkResults,
-                        maxUniqueSymbols = targetSignalLimit
-                    )
-                    _status.update {
-                        it.copy(
-                            isRunning = true,
-                            nextScheduledTimeIst = nextScheduleLabel(cfg, prefs),
-                            statusMessage = "Scanning Slot #$slotNumber '${rule.label}': $scannedCount/${tickers.size} • ${ruleFoundBySymbol.size}/$targetSignalLimit symbol(s)..."
-                        )
-                    }
-                    if (ruleFoundBySymbol.size >= targetSignalLimit) break
-                }
-
-                val ruleFound = ruleFoundBySymbol.values.map { it.copy(sourceLabel = slotSourceLabel) }
-                mergeSignalsPreferringConfluence(allDiscoveredBySymbol, ruleFound)
-
-                for (sig in ruleFound) {
-                    val key = "${rule.id}::${sig.symbol.trim().uppercase(Locale.US)}"
-                    val queued = QueuedTelegramSignal(
-                        symbol = sig.symbol,
-                        coinDcxPair = sig.coinDcxPair,
-                        timeframe = sig.timeframe.uppercase(Locale.US),
-                        dmiStatus = sig.dmiStatus,
-                        signalType = sig.signalType,
-                        currentPrice = sig.currentPrice,
-                        entryEma = sig.entryEma,
-                        emaPeriod = sig.emaPeriod,
-                        tpPrice = sig.tpPrice,
-                        slPrice = sig.calculatedSlPrice,
-                        dmiCandleSl = sig.sl,
-                        adx = sig.adx,
-                        rsi = sig.rsi,
-                        dayChangePercent = sig.dayChangePercent,
-                        dateIst = todayIst,
-                        timestampIst = sig.timestampIst,
-                        tpPercent = rule.tpPercent,
-                        slPercent = rule.slPercent,
-                        ruleLabel = rule.label,
-                        ruleId = rule.id,
-                        ruleSlotNumber = slotNumber,
-                        ruleFrequency = rule.frequencyDisplay,
-                        ruleTargetSummary = rule.targetSummary
-                    )
-                    val existingItem = newQueuedByKey[key]
-                    if (existingItem == null || isConfluenceQueued(queued) || !isConfluenceQueued(existingItem)) {
-                        newQueuedByKey[key] = queued
-                    }
-                }
-
-                if (rule.isIntervalMode) {
-                    val nowExecMs = System.currentTimeMillis()
-                    val activeSlot = computeLatestAlignedSlotEpoch(rule, nowExecMs + 15_000L) ?: nowExecMs
-                    prefs.setRuleLastRunEpochMs(rule.id, maxOf(nowExecMs, activeSlot))
-                } else {
-                    val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = istTimeZone }
-                    val yesterdayCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, -1) }
-                    val yesterdayIst = dateFmt.format(yesterdayCal.time)
-                    val targetMinutesIst = rule.hourIst * 60 + rule.minuteIst
-                    val cycleDate = resolveDueCycleDateIst(
-                        rule = rule,
-                        currentMinutesIst = currentMinutesIst,
-                        todayIst = todayIst,
-                        yesterdayIst = yesterdayIst,
-                        lastRunDateIst = "",
-                        isFromAlarm = true
-                    ) ?: todayIst
-                    if (!isManualTrigger || currentMinutesIst >= targetMinutesIst) {
-                        prefs.setRuleLastRunDateIst(rule.id, cycleDate)
-                    }
                 }
             }
 
-            val allDiscoveredSignals = allDiscoveredBySymbol.values.toList()
-            val newQueuedSignals = newQueuedByKey.values.toList()
+            val deduped = discovered.distinctBy { it.symbol.uppercase(Locale.US) }
+            if (deduped.isNotEmpty()) {
+                repo.addDiscoveredSignals(deduped)
+                _discoveredSignalsFlow.tryEmit(deduped)
+                if (scannerCfg.isSoundAlertEnabled) {
+                    SignalSoundAlertHelper.playDmiBeep(appContext)
+                }
+            }
 
-            if (allDiscoveredSignals.isNotEmpty()) {
-                repo.addDiscoveredSignals(allDiscoveredSignals)
-                _discoveredSignalsFlow.tryEmit(allDiscoveredSignals)
+            if (!isManualTrigger) {
+                val activeSlot = computeLatest15mPlus2SlotEpoch(System.currentTimeMillis() + 15_000L)
+                prefs.last15mSlotEpochMs = maxOf(System.currentTimeMillis(), activeSlot)
+            }
+
+            val queuedItems = deduped.map { sig ->
+                QueuedTelegramSignal(
+                    symbol = sig.symbol,
+                    coinDcxPair = sig.coinDcxPair,
+                    timeframe = "15M",
+                    dmiStatus = sig.dmiStatus,
+                    signalType = sig.signalType,
+                    currentPrice = sig.currentPrice,
+                    entryEma = sig.entryEma,
+                    emaPeriod = 20,
+                    tpPrice = sig.tpPrice,
+                    slPrice = sig.swingSl,
+                    dmiCandleSl = sig.swingSl,
+                    adx = sig.adx,
+                    rsi = 0.0,
+                    dayChangePercent = sig.dayChangePercent,
+                    dateIst = todayIst,
+                    timestampIst = sig.timestampIst,
+                    tpPercent = scannerCfg.v2TpPercent,
+                    slPercent = 0.0,
+                    ruleLabel = if (isManualTrigger) "Manual 15m V2" else "15m V2 Auto",
+                    ruleId = if (isManualTrigger) "v2_manual_15m" else "v2_auto_15m",
+                    ruleSlotNumber = 0,
+                    ruleFrequency = ":02/:17/:32/:47 IST",
+                    ruleTargetSummary = listSummary,
+                    signalCode = sig.signalCode,
+                    anchorLabel = sig.anchorLabel,
+                    anchorDiffPct = sig.anchorDiffPct,
+                    plusDi = sig.plusDi,
+                    minusDi = sig.minusDi,
+                    atrPct = sig.atrPct,
+                    candleTimeIst = sig.candleTimeIst
+                )
             }
 
             val nowTimestampIst = DmiSignalSetup.getCurrentIstTimestamp()
             prefs.lastScheduledRunTimeIst = nowTimestampIst
             prefs.lastScheduledRunDateIst = todayIst
-
-            if (lastError != null && allDiscoveredSignals.isEmpty() && newQueuedSignals.isEmpty()) {
-                prefs.lastScheduledStatusMessage = lastError
-                _status.update {
-                    it.copy(
-                        isRunning = false,
-                        lastRunTimeIst = nowTimestampIst,
-                        lastRunDateIst = todayIst,
-                        statusMessage = lastError
-                    )
-                }
-                return@withContext false
-            }
-
-            val existingQueue = prefs.getPendingTelegramSignals().toMutableList()
-            for (item in newQueuedSignals) {
-                val itemConfluence = isConfluenceQueued(item)
-                val sameSlotPredicate: (QueuedTelegramSignal) -> Boolean = { existing ->
-                    val sameRule = (existing.ruleId.isNotBlank() && existing.ruleId == item.ruleId) ||
-                        (existing.ruleId.isBlank() && existing.ruleLabel == item.ruleLabel)
-                    sameRule &&
-                        existing.symbol.equals(item.symbol, ignoreCase = true) &&
-                        existing.dateIst == item.dateIst
-                }
-                val hasConfluenceSameDay = !itemConfluence && existingQueue.any {
-                    sameSlotPredicate(it) && isConfluenceQueued(it)
-                }
-                if (hasConfluenceSameDay) continue
-
-                existingQueue.removeAll(sameSlotPredicate)
-                existingQueue.add(item)
-            }
-
             var lastSentTime = prefs.lastTelegramSentTimeIst
-            val finalStatusMsg: String
-            val finalQueue: List<QueuedTelegramSignal>
 
-            if (existingQueue.isNotEmpty()) {
+            val finalQueue: List<QueuedTelegramSignal>
+            val finalStatusMsg: String
+            if (queuedItems.isNotEmpty()) {
                 if (cfg.telegramBotToken.isNotBlank() && cfg.telegramChatId.isNotBlank()) {
-                    val sendResult = TelegramApiClient.sendSignalsBatch(
+                    val sendRes = TelegramApiClient.sendSignalsBatch(
                         botToken = cfg.telegramBotToken,
                         chatId = cfg.telegramChatId,
-                        signals = existingQueue,
+                        signals = queuedItems,
                         config = cfg
                     )
-                    if (sendResult.isSuccess) {
+                    if (sendRes.isSuccess) {
                         lastSentTime = nowTimestampIst
                         prefs.lastTelegramSentTimeIst = lastSentTime
                         finalQueue = emptyList()
                         prefs.savePendingTelegramSignals(finalQueue)
-                        finalStatusMsg = "Sent ${existingQueue.size} signal(s) to Telegram at $nowTimestampIst IST."
+                        finalStatusMsg = "15m V2 sent ${queuedItems.size} signal(s) to Telegram."
                         notifyTelegramSent(
                             context = appContext,
-                            count = existingQueue.size,
-                            symbolsPreview = existingQueue.joinToString(", ") { "${it.symbol}(${it.timeframe})" }
+                            count = queuedItems.size,
+                            symbolsPreview = queuedItems.joinToString(", ") { "${it.symbol}[${it.signalCode}]" }
                         )
                     } else {
-                        finalQueue = existingQueue
+                        finalQueue = queuedItems
                         prefs.savePendingTelegramSignals(finalQueue)
-                        val err = sendResult.exceptionOrNull()?.message ?: "Unknown error"
-                        finalStatusMsg = "Telegram error ($err). ${finalQueue.size} signal(s) queued."
+                        val err = sendRes.exceptionOrNull()?.message ?: "Unknown error"
+                        finalStatusMsg = "TG error ($err). ${finalQueue.size} signal(s) queued."
                     }
                 } else {
-                    finalQueue = existingQueue
+                    finalQueue = queuedItems
                     prefs.savePendingTelegramSignals(finalQueue)
-                    finalStatusMsg = "${finalQueue.size} signal(s) ready — add Telegram Token & Chat ID in Settings."
+                    finalStatusMsg = "Found ${queuedItems.size} signal(s). Add TG token/chat ID to auto-send."
                 }
             } else {
-                finalQueue = emptyList()
-                prefs.savePendingTelegramSignals(finalQueue)
-                finalStatusMsg = "Scan complete at $nowTimestampIst IST — 0 signals found."
+                finalQueue = prefs.getPendingTelegramSignals()
+                finalStatusMsg = "15m V2 scan done (${tickers.size} unique$overlapNote) — 0 signals."
             }
 
             prefs.lastScheduledStatusMessage = finalStatusMsg
@@ -795,29 +820,38 @@ object ScheduledScannerManager {
                     lastRunTimeIst = nowTimestampIst,
                     lastRunDateIst = todayIst,
                     lastTelegramSentTimeIst = lastSentTime,
+                    isInBlackoutNow = isCurrentlyInBlackout(System.currentTimeMillis(), cfg.blackoutWindows),
                     nextScheduledTimeIst = nextScheduleLabel(cfg, prefs),
                     statusMessage = finalStatusMsg
                 )
             }
-            if (prefs.isBackgroundServiceEnabled) {
+            if (prefs.isBackgroundServiceEnabled && cfg.autoScan15mEnabled) {
                 scheduleDailyAlarm(appContext)
             }
             true
         } catch (e: Exception) {
-            Log.e(TAG, "Scheduled scan failed", e)
-            val errMsg = "Scheduled scan error: ${e.message ?: "Unknown error"}"
+            Log.e(TAG, "15m V2 scan failed", e)
+            val errMsg = "15m V2 error: ${e.message ?: "Unknown error"}"
             prefsOrNull(appContext)?.lastScheduledStatusMessage = errMsg
-            _status.update {
-                it.copy(
-                    isRunning = false,
-                    statusMessage = errMsg
-                )
-            }
+            _status.update { it.copy(isRunning = false, statusMessage = errMsg) }
             false
         } finally {
             scanMutex.unlock()
         }
     }
+
+    suspend fun executeScheduledScan(
+        context: Context,
+        isManualTrigger: Boolean,
+        scannerRules: ScannerConfig = ScannerConfig(),
+        repositoryOverride: DmiScannerRepository? = null,
+        specificRules: List<ScheduleRule>? = null
+    ): Boolean = execute15mV2Scan(
+        context = context,
+        isManualTrigger = isManualTrigger,
+        scannerConfigOverride = scannerRules,
+        repositoryOverride = repositoryOverride
+    )
 
     suspend fun sendPendingSignalsNow(context: Context): Result<Int> = withContext(Dispatchers.IO) {
         init(context)
@@ -893,25 +927,43 @@ object ScheduledScannerManager {
         return TelegramApiClient.sendMessage(botToken, chatId, testText)
     }
 
+    internal fun buildLiveSignalDedupeKey(sig: DmiSignalSetup): String {
+        val tf = sig.timeframe.uppercase(Locale.US)
+        val code = sig.signalCode.ifBlank { sig.signalType }.uppercase(Locale.US)
+        val candlePart = sig.candleTimeIst.trim().replace(" ", "_")
+        return if (candlePart.isNotBlank()) {
+            "${sig.symbol}_${tf}_${code}_${candlePart}"
+        } else {
+            "${sig.symbol}_${tf}_${code}"
+        }
+    }
+
     suspend fun sendLiveSignalsIfEnabled(
         context: Context,
         discovered: List<DmiSignalSetup>
-    ) = withContext(Dispatchers.IO) {
-        if (discovered.isEmpty()) return@withContext
+    ): String = withContext(Dispatchers.IO) {
+        if (discovered.isEmpty()) return@withContext ""
         init(context)
         val appContext = context.applicationContext
         val prefs = AppPreferences(appContext)
         val cfg = prefs.getScheduledScanConfig()
-        if (!cfg.autoSendLiveScanToTelegram) return@withContext
-        if (cfg.telegramBotToken.isBlank() || cfg.telegramChatId.isBlank()) return@withContext
+        if (!cfg.autoSendLiveScanToTelegram) {
+            return@withContext "TG off"
+        }
+        if (cfg.telegramBotToken.isBlank() || cfg.telegramChatId.isBlank()) {
+            val msg = "TG missing token/chat ID"
+            prefs.lastScheduledStatusMessage = msg
+            _status.update { it.copy(statusMessage = msg) }
+            return@withContext msg
+        }
 
         val todayIst = DmiSignalSetup.getCurrentIstDate()
         val deduped = deduplicateBySymbolPreferringConfluence(discovered)
-        val keyMap = deduped.associateBy { sig ->
-            "${sig.symbol}_${sig.timeframe.uppercase(Locale.US)}_${sig.signalType}"
-        }
+        val keyMap = deduped.associateBy { sig -> buildLiveSignalDedupeKey(sig) }
         val unsentKeys = prefs.filterUnsentLiveSignalsToday(keyMap.keys.toList(), todayIst)
-        if (unsentKeys.isEmpty()) return@withContext
+        if (unsentKeys.isEmpty()) {
+            return@withContext "TG already sent"
+        }
 
         val scannerCfg = prefs.getScannerConfig()
         val liveListSummary = ScanTargetMode.summarize(
@@ -920,11 +972,6 @@ object ScheduledScannerManager {
             topLosersCount = scannerCfg.topLosersCount,
             topVolumeCount = scannerCfg.topSymbolsCount
         )
-        val liveFreqLabel = if (scannerCfg.isAutoScanEnabled) {
-            "Live Auto-Loop (${scannerCfg.scanIntervalSeconds}s)"
-        } else {
-            "Manual Live Scan"
-        }
 
         val toSendSignals = unsentKeys.mapNotNull { keyMap[it] }
         val queuedItems = toSendSignals.map { sig ->
@@ -938,20 +985,27 @@ object ScheduledScannerManager {
                 entryEma = sig.entryEma,
                 emaPeriod = sig.emaPeriod,
                 tpPrice = sig.tpPrice,
-                slPrice = sig.calculatedSlPrice,
+                slPrice = sig.effectiveSlPrice,
                 dmiCandleSl = sig.sl,
                 adx = sig.adx,
                 rsi = sig.rsi,
                 dayChangePercent = sig.dayChangePercent,
                 dateIst = todayIst,
                 timestampIst = sig.timestampIst,
-                tpPercent = cfg.tpPercent,
-                slPercent = cfg.slPercent,
-                ruleLabel = "Live Scanner",
-                ruleId = "live_scanner",
+                tpPercent = scannerCfg.v2TpPercent,
+                slPercent = 0.0,
+                ruleLabel = "Manual 15m V2",
+                ruleId = "v2_manual_15m",
                 ruleSlotNumber = 0,
-                ruleFrequency = liveFreqLabel,
-                ruleTargetSummary = liveListSummary
+                ruleFrequency = ":02/:17/:32/:47 IST",
+                ruleTargetSummary = liveListSummary,
+                signalCode = sig.signalCode,
+                anchorLabel = sig.anchorLabel,
+                anchorDiffPct = sig.anchorDiffPct,
+                plusDi = sig.plusDi,
+                minusDi = sig.minusDi,
+                atrPct = sig.atrPct,
+                candleTimeIst = sig.candleTimeIst
             )
         }
 
@@ -978,11 +1032,13 @@ object ScheduledScannerManager {
                 count = queuedItems.size,
                 symbolsPreview = queuedItems.joinToString(", ") { "${it.symbol}(${it.timeframe})" }
             )
+            "TG sent ${queuedItems.size}"
         } else {
             val err = res.exceptionOrNull()?.message ?: "Unknown error"
-            val msg = "Live Telegram error: $err"
-            prefs.lastScheduledStatusMessage = msg
-            _status.update { it.copy(statusMessage = msg) }
+            val msg = "TG err: $err"
+            prefs.lastScheduledStatusMessage = "Live Telegram error: $err"
+            _status.update { it.copy(statusMessage = "Live Telegram error: $err") }
+            msg
         }
     }
 

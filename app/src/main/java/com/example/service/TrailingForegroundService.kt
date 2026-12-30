@@ -19,7 +19,10 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.engine.TrailingExecutionManager
 import com.example.data.preferences.AppPreferences
+import com.example.data.scanner.BtcScannerManager
 import com.example.data.scanner.ScheduledScannerManager
+import com.example.data.scanner.ZecStrategyManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -200,6 +203,8 @@ class TrailingForegroundService : Service() {
         createNotificationChannel()
         TrailingExecutionManager.init(applicationContext)
         ScheduledScannerManager.init(applicationContext)
+        BtcScannerManager.init(applicationContext)
+        ZecStrategyManager.init(applicationContext)
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         wakeLock = powerManager?.newWakeLock(
@@ -319,6 +324,8 @@ class TrailingForegroundService : Service() {
                     wakeLock?.acquire(150_000L)
                     val summary = runSyncCycle()
                     updateNotification(summary)
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     Log.e(TAG, "Error in trailing loop", e)
                     updateNotification("Sync error: ${e.localizedMessage ?: "Unknown error"}")
@@ -345,16 +352,14 @@ class TrailingForegroundService : Service() {
                     null
                 }
                 val pollSecs = TrailingExecutionManager.getPollIntervalSeconds().coerceIn(3, 3600)
-                var waitSecs = if (scannerCfg.isAutoScanEnabled) {
-                    if (prefs.apiKey.isBlank() || prefs.apiSecret.isBlank()) {
-                        scannerCfg.scanIntervalSeconds.coerceIn(5, 300)
-                    } else {
-                        minOf(pollSecs, scannerCfg.scanIntervalSeconds.coerceIn(5, 300))
-                    }
-                } else {
-                    pollSecs
-                }
-                if (minRuleIntervalSecs != null) {
+                val btcCfg = BtcScannerManager.config.value
+                val zecCfg = ZecStrategyManager.config.value
+                var waitSecs = pollSecs
+                if (zecCfg.monitorEnabled) {
+                    waitSecs = minOf(waitSecs, 10)
+                } else if (schedCfg.autoScan15mEnabled || btcCfg.auto15mEnabled || btcCfg.auto1dEnabled || btcCfg.auto4hEnabled) {
+                    waitSecs = minOf(waitSecs, 25)
+                } else if (minRuleIntervalSecs != null) {
                     waitSecs = minOf(waitSecs, minRuleIntervalSecs.coerceIn(10, 45))
                 }
                 delay(waitSecs * 1000L)
@@ -371,10 +376,30 @@ class TrailingForegroundService : Service() {
 
         try {
             ScheduledScannerManager.checkAndRunIfDue(appContext, isFromAlarm = false)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "Scheduled scan check failed: ${e.message}")
         }
 
+        try {
+            BtcScannerManager.checkAndRunIfDue(appContext, isFromAlarm = false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.w(TAG, "BTC scan check failed: ${e.message}")
+        }
+
+        try {
+            ZecStrategyManager.checkAndRunIfDue(appContext)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.w(TAG, "ZEC 1m strategy check failed: ${e.message}")
+        }
+
+        /*
+        // TEMPORARY COMMENT: Replaced arbitrary live loop scanning with fixed 15m+2m (:02/:17/:32/:47 IST) auto-scan
         val scannerCfg = prefs.getScannerConfig()
         if (scannerCfg.isAutoScanEnabled && !ScheduledScannerManager.isUiLiveScanActive()) {
             val nowMs = System.currentTimeMillis()
@@ -388,10 +413,17 @@ class TrailingForegroundService : Service() {
                 }
             }
         }
+        */
 
         val status = ScheduledScannerManager.status.value
         val nextSched = status.nextScheduledTimeIst
-        val loopSuffix = if (scannerCfg.isAutoScanEnabled) " • Loop ${scannerCfg.scanIntervalSeconds}s" else ""
+        val btcCfg = BtcScannerManager.config.value
+        val zecCfg = ZecStrategyManager.config.value
+        val loopSuffix = buildString {
+            if (prefs.getScheduledScanConfig().autoScan15mEnabled) append(" • 15m V2")
+            if (btcCfg.auto15mEnabled || btcCfg.auto1dEnabled || btcCfg.auto4hEnabled) append(" • BTC")
+            if (zecCfg.monitorEnabled) append(" • ZEC")
+        }
         val tgSuffix = if (status.lastTelegramSentTimeIst != "--:--:--") " • TG ${status.lastTelegramSentTimeIst}" else ""
 
         if (prefs.apiKey.isBlank() || prefs.apiSecret.isBlank()) {

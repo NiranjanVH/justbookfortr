@@ -38,7 +38,20 @@ data class TimeframeSignalDetail(
     val emaEntry: Double = 0.0,
     val emaPeriod: Int = 20,
     val tpPrice: Double = 0.0,
-    val slPrice: Double = 0.0
+    val slPrice: Double = 0.0,
+    // V2.py fields
+    val signalCode: String = "",
+    val anchorLabel: String = "",
+    val anchorDiffPct: Double = 0.0,
+    val atr: Double = 0.0,
+    val atrDiff: Double = 0.0,
+    val atrPct: Double = 0.0,
+    val swingSl: Double = 0.0,
+    val ema20: Double = 0.0,
+    val ema50: Double = 0.0,
+    val ema100: Double = 0.0,
+    val vwap1w: Double = 0.0,
+    val candleTimeIst: String = ""
 )
 
 data class DmiSignalSetup(
@@ -47,7 +60,7 @@ data class DmiSignalSetup(
     val coinDcxPair: String = "",
     val currentPrice: Double,
     val timeframe: String,
-    val dmiStatus: String, // "BULL$", "BULLISH", "BEAR$", "BEARISH"
+    val dmiStatus: String, // V2: "BULL_CROSS", "BULL_KISS", "BEAR_CROSS", "BEAR_KISS" (or legacy "BULL$"/"BULLISH")
     val rsi: Double,
     val sl: Double,
     val entryEma: Double = 0.0,
@@ -66,21 +79,50 @@ data class DmiSignalSetup(
     val isConfluence: Boolean = matchedTimeframes.size >= 2,
     val timestampIst: String = getCurrentIstTimestamp(),
     val timestampEpoch: Long = System.currentTimeMillis(),
-    val sourceLabel: String = ""
+    val sourceLabel: String = "",
+    // V2.py fields
+    val signalCode: String = "", // "+TC", "-TC", "+KS", "-KS"
+    val anchorLabel: String = "", // "EMA20", "EMA50", "EMA100", "VWAP_1W"
+    val anchorDiffPct: Double = 0.0,
+    val atr: Double = 0.0,
+    val atrDiff: Double = 0.0,
+    val atrPct: Double = 0.0,
+    val swingSl: Double = 0.0,
+    val ema20: Double = 0.0,
+    val ema50: Double = 0.0,
+    val ema100: Double = 0.0,
+    val vwap1w: Double = 0.0,
+    val candleTimeIst: String = "",
+    val isV2Signal: Boolean = false
 ) {
     val isBullish: Boolean
-        get() = dmiStatus.contains("BULL", ignoreCase = true)
+        get() = dmiStatus.contains("BULL", ignoreCase = true) || signalCode.startsWith("+")
 
     val isSuperTrend: Boolean
-        get() = dmiStatus.endsWith("$")
+        get() = dmiStatus.endsWith("$") || signalCode.contains("KS")
 
     val signalType: String
         get() = if (isBullish) "LONG" else "SHORT"
 
+    val displayBadge: String
+        get() = signalCode.ifBlank { dmiStatus }
+
+    val effectiveEntryPrice: Double
+        get() = if (entryEma > 0.0) entryEma else currentPrice
+
+    val effectiveSlPrice: Double
+        get() = when {
+            swingSl > 0.0 -> swingSl
+            calculatedSlPrice > 0.0 -> calculatedSlPrice
+            else -> sl
+        }
+
     val slDistancePercent: Double
         get() {
-            if (currentPrice <= 0.0) return 0.0
-            return ((sl - currentPrice) / currentPrice) * 100.0
+            val base = effectiveEntryPrice
+            val targetSl = effectiveSlPrice
+            if (base <= 0.0 || targetSl <= 0.0) return 0.0
+            return ((targetSl - base) / base) * 100.0
         }
 
     companion object {
@@ -312,13 +354,57 @@ data class ScheduleRule(
         get() = ScanTargetMode.summarize(effectiveTargetModes, topGainersCount, topLosersCount, topVolumeCount)
 }
 
+data class BlackoutWindow(
+    val id: String = UUID.randomUUID().toString(),
+    val fromHourIst: Int = 23,
+    val fromMinuteIst: Int = 0,
+    val toHourIst: Int = 6,
+    val toMinuteIst: Int = 0,
+    val isEnabled: Boolean = true
+) {
+    val formattedRange: String
+        get() = "${formatShort12Hour(fromHourIst, fromMinuteIst)} – ${formatShort12Hour(toHourIst, toMinuteIst)}"
+
+    fun containsTime(hourIst: Int, minuteIst: Int): Boolean {
+        if (!isEnabled) return false
+        val cur = hourIst.coerceIn(0, 23) * 60 + minuteIst.coerceIn(0, 59)
+        val from = fromHourIst.coerceIn(0, 23) * 60 + fromMinuteIst.coerceIn(0, 59)
+        val to = toHourIst.coerceIn(0, 23) * 60 + toMinuteIst.coerceIn(0, 59)
+        if (from == to) return false
+        return if (from < to) {
+            cur in from until to
+        } else {
+            // Overnight wraparound e.g. 23:00 -> 06:00
+            cur >= from || cur < to
+        }
+    }
+
+    companion object {
+        fun formatShort12Hour(hour24: Int, minute: Int): String {
+            val h = hour24.coerceIn(0, 23)
+            val m = minute.coerceIn(0, 59)
+            val amPm = if (h >= 12) "PM" else "AM"
+            val h12 = when {
+                h == 0 -> 12
+                h > 12 -> h - 12
+                else -> h
+            }
+            return String.format(Locale.US, "%d:%02d%s", h12, m, amPm)
+        }
+
+        fun isWithinAny(hourIst: Int, minuteIst: Int, windows: List<BlackoutWindow>): Boolean {
+            return windows.any { it.containsTime(hourIst, minuteIst) }
+        }
+    }
+}
+
 data class ScheduledScanConfig(
     val isEnabled: Boolean = true,
     val scheduleHourIst: Int = 6,
     val scheduleMinuteIst: Int = 0,
-    val scheduledTimeframe: String = "1d",
-    val minSignalsToSend: Int = 3,
-    val tpPercent: Double = 0.5,
+    val scheduledTimeframe: String = "15m",
+    val minSignalsToSend: Int = 10,
+    val tpPercent: Double = 1.0,
     val slPercent: Double = 0.5,
     val slReferenceMode: SlReferenceMode = SlReferenceMode.FROM_EMA_ENTRY,
     val emaPeriod15m: Int = 20,
@@ -328,7 +414,10 @@ data class ScheduledScanConfig(
     val telegramBotToken: String = "",
     val telegramChatId: String = "",
     val autoSendLiveScanToTelegram: Boolean = true,
-    val rules: List<ScheduleRule> = listOf(defaultMorningRule())
+    val rules: List<ScheduleRule> = listOf(defaultMorningRule()),
+    // V2 15m+2m auto-scan controls
+    val autoScan15mEnabled: Boolean = true,
+    val blackoutWindows: List<BlackoutWindow> = emptyList()
 ) {
     fun getEmaPeriodForTimeframe(timeframe: String): Int {
         val matchingRule = rules.firstOrNull { rule ->
@@ -352,30 +441,28 @@ data class ScheduledScanConfig(
         get() = rules.filter { it.isEnabled }
 
     val formattedTimeIst: String
-        get() {
-            val first = activeRules.firstOrNull()
-            return first?.frequencyDisplay
-                ?: ScheduleRule.format12HourIst(scheduleHourIst, scheduleMinuteIst)
-        }
+        get() = "15m (:02/:17/:32/:47)"
 
     companion object {
         fun defaultMorningRule(): ScheduleRule = ScheduleRule(
-            id = "rule_default_6am_1d",
-            label = "Daily 1D",
+            id = "rule_default_15m_v2",
+            label = "15m V2 Auto",
             isEnabled = true,
-            hourIst = 6,
-            minuteIst = 0,
-            repeatIntervalMinutes = 0,
-            timeframe = "1d",
+            hourIst = 0,
+            minuteIst = 2,
+            repeatIntervalMinutes = 15,
+            repeatHours = 0,
+            repeatMinutes = 15,
+            timeframe = "15m",
             requireConfluence = false,
-            timeframes = listOf("1d"),
+            timeframes = listOf("15m"),
             emaPeriod = 20,
             targetMode = ScanTargetMode.GAINERS_AND_LOSERS,
-            targetModes = listOf(ScanTargetMode.TOP_GAINERS, ScanTargetMode.TOP_LOSERS),
+            targetModes = listOf(ScanTargetMode.TOP_GAINERS, ScanTargetMode.TOP_LOSERS, ScanTargetMode.TOP_VOLUME),
             topGainersCount = 10,
             topLosersCount = 10,
             topVolumeCount = 20,
-            tpPercent = 0.5,
+            tpPercent = 1.0,
             slPercent = 0.5,
             slReferenceMode = SlReferenceMode.FROM_EMA_ENTRY
         )
@@ -399,13 +486,21 @@ data class QueuedTelegramSignal(
     val dayChangePercent: Double,
     val dateIst: String,
     val timestampIst: String,
-    val tpPercent: Double = 0.5,
+    val tpPercent: Double = 1.0,
     val slPercent: Double = 0.5,
     val ruleLabel: String = "",
     val ruleId: String = "",
     val ruleSlotNumber: Int = 0,
     val ruleFrequency: String = "",
-    val ruleTargetSummary: String = ""
+    val ruleTargetSummary: String = "",
+    // V2 fields
+    val signalCode: String = "",
+    val anchorLabel: String = "",
+    val anchorDiffPct: Double = 0.0,
+    val plusDi: Double = 0.0,
+    val minusDi: Double = 0.0,
+    val atrPct: Double = 0.0,
+    val candleTimeIst: String = ""
 )
 
 data class ScheduledScanStatus(
@@ -414,30 +509,48 @@ data class ScheduledScanStatus(
     val lastRunTimeIst: String = "--:--:--",
     val lastRunDateIst: String = "",
     val lastTelegramSentTimeIst: String = "--:--:--",
-    val nextScheduledTimeIst: String = "06:00 AM IST",
-    val statusMessage: String = "06:00 AM IST • 1D • Top 10 Gain + Top 10 Lose ready"
+    val nextScheduledTimeIst: String = ":02/:17/:32/:47",
+    val isInBlackoutNow: Boolean = false,
+    val statusMessage: String = "15m V2 Auto (:02/:17/:32/:47 IST) ready"
 )
 
 data class ScannerConfig(
     val scanTargetMode: ScanTargetMode = ScanTargetMode.GAINERS_AND_LOSERS,
-    val scanTargetModes: List<ScanTargetMode> = ScanTargetMode.normalizeModes(emptyList(), scanTargetMode),
+    val scanTargetModes: List<ScanTargetMode> = listOf(
+        ScanTargetMode.TOP_GAINERS,
+        ScanTargetMode.TOP_LOSERS,
+        ScanTargetMode.TOP_VOLUME
+    ),
     val topSymbolsCount: Int = 20,
     val topGainersCount: Int = 10,
     val topLosersCount: Int = 10,
-    val timeframes: List<String> = listOf("4h", "1d"),
-    val requireMultiTimeframeConfluence: Boolean = true,
-    val dmiPeriod: Int = 14,
-    val adxPeriod: Int = 14,
-    val adxMin: Double = 20.0,
-    val extraAdxEnabled: Boolean = true,
+    val timeframes: List<String> = listOf("15m"),
+    val requireMultiTimeframeConfluence: Boolean = false,
+    val dmiPeriod: Int = DmiScannerEngine.V2_DI_LEN,
+    val adxPeriod: Int = DmiScannerEngine.V2_ADX_LEN,
+    val adxMin: Double = DmiScannerEngine.V2_ADX_MIN,
+    val extraAdxEnabled: Boolean = false,
     val extraAdxDelta1: Double = 1.5,
     val extraAdxDelta2: Double = 1.5,
     val extraAdxRequireBothCandles: Boolean = true,
     val extraAdxAsStrictFilter: Boolean = false,
-    val klineLimit: Int = 200,
+    val klineLimit: Int = 1000,
     val scanIntervalSeconds: Int = 15,
     val isAutoScanEnabled: Boolean = false,
-    val isSoundAlertEnabled: Boolean = true
+    val isSoundAlertEnabled: Boolean = true,
+    // V2.py parameters
+    val v2UsePercentAtr: Boolean = DmiScannerEngine.V2_USE_PERCENT_ATR,
+    val v2AtrPctMin: Double = DmiScannerEngine.V2_ATR_PCT_MIN,
+    val v2AtrDiffPctMin: Double = DmiScannerEngine.V2_ATR_DIFF_PCT_MIN,
+    val v2TpPercent: Double = 1.0,
+    val v2AdxCrossMin: Double = DmiScannerEngine.V2_ADX_CROSS_OR_MIN,
+    val v2CrossDiDiffMin: Double = DmiScannerEngine.V2_CROSS_DI_OR_DIFF,
+    val v2CrossDiMinC0: Double = DmiScannerEngine.V2_CROSS_DI_MIN_C0,
+    val v2KissAdxMin: Double = DmiScannerEngine.V2_ADX_MIN,
+    val v2KissDiMinC0: Double = DmiScannerEngine.V2_KISS_DI_MIN_C0,
+    val defaultOrderLeverage: Int = 5,
+    val defaultOrderQty: Double = 0.001,
+    val blockedSymbols: List<String> = emptyList()
 ) {
     val effectiveTargetModes: List<ScanTargetMode>
         get() = ScanTargetMode.normalizeModes(scanTargetModes, scanTargetMode)
@@ -455,5 +568,5 @@ data class ScannerUiState(
     val selectedSignalFilter: String = "ALL",
     val lastScanTimeIst: String = "--:--:--",
     val activeCoinDcxCount: Int = 0,
-    val statusMessage: String = "Ready to scan live CoinDCX Futures 24h list"
+    val statusMessage: String = "Ready — 15m V2 Scanner (:02/:17/:32/:47 IST)"
 )

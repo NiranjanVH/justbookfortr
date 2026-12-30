@@ -16,6 +16,48 @@ import java.util.Locale
 object TrailingSlEngine {
 
     /**
+     * Normalizes a coin/pair string to its uppercase base symbol (e.g. "B-BTC_USDT", "BTCUSDT", "btc" -> "BTC").
+     */
+    fun normalizeBaseSymbol(raw: String): String {
+        val trimmed = raw.trim().uppercase(Locale.US)
+        if (trimmed.isEmpty()) return ""
+        val afterDash = if (trimmed.contains("-")) trimmed.substringAfter("-") else trimmed
+        val noUnderscore = afterDash.replace("_", "").replace("-", "").replace("/", "")
+        return when {
+            noUnderscore.endsWith("USDT") && noUnderscore.length > 4 -> noUnderscore.removeSuffix("USDT")
+            noUnderscore.endsWith("INR") && noUnderscore.length > 3 -> noUnderscore.removeSuffix("INR")
+            else -> noUnderscore
+        }
+    }
+
+    /**
+     * Parses a user-entered comma/space/newline-separated excluded symbol list into clean unique entries.
+     */
+    fun parseExcludedSymbols(raw: String): List<String> {
+        return raw.split(',', ';', '\n', ' ')
+            .map { normalizeBaseSymbol(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    /**
+     * Returns true if the given position symbol/pair matches any symbol in the excluded list.
+     */
+    fun isSymbolExcluded(
+        positionSymbol: String,
+        positionPair: String?,
+        excludedSymbols: List<String>
+    ): Boolean {
+        if (excludedSymbols.isEmpty()) return false
+        val excludedNorm = excludedSymbols.map { normalizeBaseSymbol(it) }.filter { it.isNotBlank() }.toSet()
+        if (excludedNorm.isEmpty()) return false
+        val posSymNorm = normalizeBaseSymbol(positionSymbol)
+        val posPairNorm = normalizeBaseSymbol(positionPair.orEmpty())
+        return (posSymNorm.isNotBlank() && posSymNorm in excludedNorm) ||
+            (posPairNorm.isNotBlank() && posPairNorm in excludedNorm)
+    }
+
+    /**
      * Calculates the return on investment (ROI %) based on position side and leverage.
      */
     fun calculateRoi(
@@ -57,18 +99,17 @@ object TrailingSlEngine {
     fun formatSlForCoinDcx(price: Double, side: String): Double {
         val step = when {
             price >= 10000.0 -> 0.1
-            price >= 1000.0 -> 0.01
             price >= 100.0 -> 0.01
             price >= 1.0 -> 0.001
-            price >= 0.01 -> 0.0001
+            price >= 0.1 -> 0.0001
             else -> 0.00001
         }
 
         val factor = 1.0 / step
         val isShort = side.equals("SHORT", ignoreCase = true)
 
-        // For short, floor to lower price (buy back cheaper)
-        // For long, ceil to higher price (sell higher)
+        // For short, ceil to slightly safer higher price only? Keep floor to lock profit closer,
+        // while evaluateTrailingPlan ensures it stays strictly above livePrice for SHORT.
         val adjusted = if (isShort) {
             floor(price * factor) / factor
         } else {
@@ -81,7 +122,7 @@ object TrailingSlEngine {
             step == 0.01 -> 2
             step == 0.001 -> 3
             step == 0.0001 -> 4
-            else -> 6
+            else -> 5
         }
         val p = 10.0.pow(decimals)
         return round(adjusted * p) / p
@@ -230,8 +271,22 @@ object TrailingSlEngine {
 
         val formattedProposedSl = formatSlForCoinDcx(candidateSl, side)
 
+        // CoinDCX create_tpsl rejects stop_market orders on the wrong side of the current price:
+        // LONG SL must be strictly below livePrice; SHORT SL must be strictly above livePrice.
+        val isValidTriggerSide = if (livePrice > 0.0) {
+            if (side.equals("LONG", ignoreCase = true)) {
+                formattedProposedSl < livePrice
+            } else {
+                formattedProposedSl > livePrice
+            }
+        } else {
+            false
+        }
+
         // Check if an SL change is recommended
-        val isSlChangeRecommended = if (existingSl == null || existingSl <= 0) {
+        val isSlChangeRecommended = if (!isValidTriggerSide) {
+            false
+        } else if (existingSl == null || existingSl <= 0) {
             true
         } else {
             if (side.equals("LONG", ignoreCase = true)) {

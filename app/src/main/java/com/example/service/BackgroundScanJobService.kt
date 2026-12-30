@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.util.Log
 import com.example.data.engine.TrailingExecutionManager
 import com.example.data.preferences.AppPreferences
+import com.example.data.scanner.BtcScannerManager
 import com.example.data.scanner.ScheduledScannerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -112,15 +113,24 @@ class BackgroundScanJobService : JobService() {
             try {
                 wakeLock?.acquire(150_000L)
                 ScheduledScannerManager.init(appContext)
+                BtcScannerManager.init(appContext)
                 needsRetry = ScheduledScannerManager.checkAndRunIfDue(
                     context = appContext,
                     isFromAlarm = true
                 )
+                val btcRetry = BtcScannerManager.checkAndRunIfDue(
+                    context = appContext,
+                    isFromAlarm = true
+                )
+                needsRetry = needsRetry || btcRetry
 
+                /*
+                // TEMPORARY COMMENT: Replaced arbitrary live loop scan with fixed 15m+2m (:02/:17/:32/:47 IST) auto-scan
                 val scannerCfg = prefs.getScannerConfig()
                 if (scannerCfg.isAutoScanEnabled && !ScheduledScannerManager.isUiLiveScanActive()) {
                     ScheduledScannerManager.executeLiveBackgroundScan(appContext)
                 }
+                */
 
                 if (prefs.apiKey.isNotBlank() && prefs.apiSecret.isNotBlank()) {
                     TrailingExecutionManager.executeSync(

@@ -89,7 +89,8 @@ data class TrailingSlPlan(
     val status: TrailingStatus = TrailingStatus.NORMAL,
     val atr: Double? = null,
     val adx: Double? = null,
-    val isAutoSlEnabled: Boolean = true
+    val isAutoSlEnabled: Boolean = true,
+    val isExcludedFromTrailing: Boolean = false
 )
 
 enum class TrailingStatus {
@@ -97,6 +98,7 @@ enum class TrailingStatus {
     ROI_ACTIVATED,      // >= 1% activation
     TIERED_LOCKED,      // Locked at 2%, 10%, 15%, 25%, or 80%
     ATR_VOLATILITY,     // ATR-based dynamic trailing
+    EXCLUDED,           // Excluded via settings symbol list
     NORMAL
 }
 
@@ -107,7 +109,8 @@ data class TrailingConfig(
     val autoTrailingEnabled: Boolean = true,
     val autoExecuteSl: Boolean = false, // When true, sets SL automatically without user interaction
     val pollIntervalSeconds: Int = 10,
-    val useAtr: Boolean = true
+    val useAtr: Boolean = true,
+    val excludedSymbols: List<String> = emptyList()
 )
 
 data class ActivityLog(

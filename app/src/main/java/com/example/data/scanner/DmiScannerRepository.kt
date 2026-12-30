@@ -1,8 +1,6 @@
 package com.example.data.scanner
 
 import android.content.Context
-import android.media.AudioManager
-import android.media.ToneGenerator
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -26,10 +24,20 @@ data class TickerVolumeGain(
     val lastPrice: Double
 )
 
+data class TickerSelectionStats(
+    val tickers: List<TickerVolumeGain>,
+    val requestedSum: Int,
+    val overlapCount: Int,
+    val blockedSkippedCount: Int
+)
+
 data class CoinDcxFuturesTargetResult(
     val tickers: List<TickerVolumeGain>,
     val totalCoinDcxPairs: Int,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val requestedSum: Int = tickers.size,
+    val overlapCount: Int = 0,
+    val blockedSkippedCount: Int = 0
 )
 
 class DmiScannerRepository(
@@ -58,14 +66,39 @@ class DmiScannerRepository(
         @Volatile
         private var signalsLoaded = false
 
-        internal fun selectTickersForConfig(
+        internal fun selectTickersWithStats(
             allTickers: List<TickerVolumeGain>,
             config: ScannerConfig
-        ): List<TickerVolumeGain> {
-            if (allTickers.isEmpty()) return emptyList()
+        ): TickerSelectionStats {
+            if (allTickers.isEmpty()) {
+                return TickerSelectionStats(emptyList(), requestedSum = 0, overlapCount = 0, blockedSkippedCount = 0)
+            }
+            val blocked = config.blockedSymbols
+            val eligibleTickers = if (blocked.isEmpty()) {
+                allTickers
+            } else {
+                allTickers.filterNot {
+                    com.example.data.engine.TrailingSlEngine.isSymbolExcluded(
+                        positionSymbol = it.symbol,
+                        positionPair = it.coinDcxPair,
+                        excludedSymbols = blocked
+                    )
+                }
+            }
+            val blockedSkipped = (allTickers.size - eligibleTickers.size).coerceAtLeast(0)
+            if (eligibleTickers.isEmpty()) {
+                return TickerSelectionStats(emptyList(), requestedSum = 0, overlapCount = 0, blockedSkippedCount = blockedSkipped)
+            }
+
             val modes = config.effectiveTargetModes
             if (modes.contains(ScanTargetMode.ALL_FUTURES)) {
-                return allTickers.sortedByDescending { it.quoteVolume }
+                val sorted = eligibleTickers.sortedByDescending { it.quoteVolume }
+                return TickerSelectionStats(
+                    tickers = sorted,
+                    requestedSum = sorted.size,
+                    overlapCount = 0,
+                    blockedSkippedCount = blockedSkipped
+                )
             }
 
             val combined = mutableListOf<TickerVolumeGain>()
@@ -73,47 +106,59 @@ class DmiScannerRepository(
                 when (mode) {
                     ScanTargetMode.GAINERS_AND_LOSERS -> {
                         combined.addAll(
-                            allTickers.sortedByDescending { it.priceChangePercent }
+                            eligibleTickers.sortedByDescending { it.priceChangePercent }
                                 .take(config.topGainersCount)
                         )
                         combined.addAll(
-                            allTickers.sortedBy { it.priceChangePercent }
+                            eligibleTickers.sortedBy { it.priceChangePercent }
                                 .take(config.topLosersCount)
                         )
                     }
                     ScanTargetMode.TOP_GAINERS -> {
                         combined.addAll(
-                            allTickers.sortedByDescending { it.priceChangePercent }
+                            eligibleTickers.sortedByDescending { it.priceChangePercent }
                                 .take(config.topGainersCount)
                         )
                     }
                     ScanTargetMode.TOP_LOSERS -> {
                         combined.addAll(
-                            allTickers.sortedBy { it.priceChangePercent }
+                            eligibleTickers.sortedBy { it.priceChangePercent }
                                 .take(config.topLosersCount)
                         )
                     }
                     ScanTargetMode.TOP_VOLUME -> {
                         combined.addAll(
-                            allTickers.sortedByDescending { it.quoteVolume }
+                            eligibleTickers.sortedByDescending { it.quoteVolume }
                                 .take(config.topSymbolsCount)
                         )
                     }
                     ScanTargetMode.LOW_VOLUME -> {
                         combined.addAll(
-                            allTickers.filter { it.quoteVolume > 0.0 }
+                            eligibleTickers.filter { it.quoteVolume > 0.0 }
                                 .sortedBy { it.quoteVolume }
-                                .ifEmpty { allTickers }
+                                .ifEmpty { eligibleTickers }
                                 .take(config.topSymbolsCount)
                         )
                     }
                     ScanTargetMode.ALL_FUTURES -> {
-                        combined.addAll(allTickers.sortedByDescending { it.quoteVolume })
+                        combined.addAll(eligibleTickers.sortedByDescending { it.quoteVolume })
                     }
                 }
             }
-            return combined.distinctBy { it.symbol }
+            val unique = combined.distinctBy { it.symbol }
+            val overlap = (combined.size - unique.size).coerceAtLeast(0)
+            return TickerSelectionStats(
+                tickers = unique,
+                requestedSum = combined.size,
+                overlapCount = overlap,
+                blockedSkippedCount = blockedSkipped
+            )
         }
+
+        internal fun selectTickersForConfig(
+            allTickers: List<TickerVolumeGain>,
+            config: ScannerConfig
+        ): List<TickerVolumeGain> = selectTickersWithStats(allTickers, config).tickers
 
         internal fun selectSignalsForSymbol(
             symbol: String,
@@ -249,8 +294,6 @@ class DmiScannerRepository(
 
     val signals: StateFlow<List<DmiSignalSetup>> = sharedSignals.asStateFlow()
 
-    private var toneGenerator: ToneGenerator? = null
-
     init {
         if (!signalsLoaded) {
             synchronized(DmiScannerRepository::class.java) {
@@ -267,25 +310,13 @@ class DmiScannerRepository(
                 }
             }
         }
-        try {
-            toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
-        } catch (e: Exception) {
-            Log.w(TAG, "ToneGenerator init failed: ${e.message}")
-        }
     }
 
     /**
-     * Plays audio beep alert 3 times (frequency tone @ 1000Hz, 300ms).
+     * Plays a soft low-volume beep in normal mode, or vibrates gently in silent/vibrate mode.
      */
-    suspend fun playSoundAlert() = withContext(Dispatchers.Default) {
-        try {
-            for (i in 0 until 3) {
-                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 300)
-                delay(350)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error playing sound alert", e)
-        }
+    suspend fun playSoundAlert() {
+        SignalSoundAlertHelper.playDmiBeep(context)
     }
 
     /**
@@ -557,11 +588,14 @@ class DmiScannerRepository(
             )
         }
 
-        val selected = selectTickersForConfig(coinDcxTickers, config)
+        val stats = selectTickersWithStats(coinDcxTickers, config)
 
         CoinDcxFuturesTargetResult(
-            tickers = selected,
-            totalCoinDcxPairs = coinDcxMap.size
+            tickers = stats.tickers,
+            totalCoinDcxPairs = coinDcxMap.size,
+            requestedSum = stats.requestedSum,
+            overlapCount = stats.overlapCount,
+            blockedSkippedCount = stats.blockedSkippedCount
         )
     }
 
@@ -672,6 +706,7 @@ class DmiScannerRepository(
                 val close = obj.optDouble("close", -1.0)
                 val volume = obj.optDouble("volume", 0.0).takeIf { !it.isNaN() } ?: 0.0
                 if (time > 0L && open > 0 && high > 0 && low > 0 && close > 0) {
+                    val computedCloseTime = time + DmiScannerEngine.intervalToMs(interval) - 1L
                     candles.add(
                         KlineCandle(
                             openTime = time,
@@ -680,7 +715,7 @@ class DmiScannerRepository(
                             low = low,
                             close = close,
                             volume = volume,
-                            closeTime = time
+                            closeTime = computedCloseTime
                         )
                     )
                 }
@@ -694,20 +729,126 @@ class DmiScannerRepository(
     }
 
     /**
-     * Scans a single CoinDCX Futures symbol across the provided timeframes.
-     * Evaluates configurable extra_adx acceleration conditions and multi-timeframe confluence.
-     * Also computes EMA Limit Entry, TP, and SL for each discovered signal using scheduledConfig.
+     * Scans a single CoinDCX Futures symbol using v2.py 15m signaling formulas ONLY
+     * (backtest, TSL swings, and LTF trail excluded).
+     * Fetches up to 1000 15m candles (~10.4 days) so 7-day rolling VWAP (672 bars) is fully populated.
+     *
+     * Previous multi-TF DMI/RSI/ADX scan logic is preserved below as a TEMPORARY COMMENT.
      */
     suspend fun scanSymbol(
         symbol: String,
         coinDcxPair: String,
-        timeframes: List<String>,
+        timeframes: List<String> = listOf(DmiScannerEngine.V2_INTERVAL),
         config: ScannerConfig,
         dayChangePercent: Double = 0.0,
         scheduledConfig: ScheduledScanConfig = ScheduledScanConfig(),
         ruleOverride: ScheduleRule? = null,
         includePrimaryTimeframe: String? = null
     ): List<DmiSignalSetup> = withContext(Dispatchers.IO) {
+        if (config.blockedSymbols.isNotEmpty() &&
+            com.example.data.engine.TrailingSlEngine.isSymbolExcluded(
+                positionSymbol = symbol,
+                positionPair = coinDcxPair,
+                excludedSymbols = config.blockedSymbols
+            )
+        ) {
+            return@withContext emptyList()
+        }
+        val tf = DmiScannerEngine.V2_INTERVAL
+        val fetchLimit = config.klineLimit.coerceIn(700, 1000)
+        val candles = getKlines(symbol, coinDcxPair, tf, fetchLimit)
+        if (candles.size < 35) return@withContext emptyList()
+
+        val eval = DmiScannerEngine.evaluateV2Signal(
+            candles = candles,
+            usePercentAtr = config.v2UsePercentAtr,
+            atrPctMin = config.v2AtrPctMin,
+            atrDiffPctMin = config.v2AtrDiffPctMin,
+            tpPercent = config.v2TpPercent,
+            diLen = config.dmiPeriod,
+            adxLen = config.adxPeriod,
+            dropFormingCandle = true,
+            adxCrossMin = config.v2AdxCrossMin,
+            crossDiDiffMin = config.v2CrossDiDiffMin,
+            crossDiMinC0 = config.v2CrossDiMinC0,
+            kissAdxMin = config.v2KissAdxMin,
+            kissDiMinC0 = config.v2KissDiMinC0
+        )
+
+        if (!eval.hasSignal) return@withContext emptyList()
+
+        val liveClose = candles.last().close.takeIf { it > 0.0 } ?: eval.closePrice
+        val anchorPrice = if (eval.entryPrice > 0.0) eval.entryPrice else eval.closePrice
+        val swingSlPrice = eval.swingSl
+        val tpPrice = eval.tpPrice
+
+        val detail = TimeframeSignalDetail(
+            timeframe = tf,
+            dmiStatus = eval.signalNames,
+            rsi = 0.0,
+            sl = swingSlPrice,
+            adx = eval.adx,
+            plusDi = eval.plusDi,
+            minusDi = eval.minusDi,
+            emaEntry = anchorPrice,
+            emaPeriod = 20,
+            tpPrice = tpPrice,
+            slPrice = swingSlPrice,
+            signalCode = eval.signalCode,
+            anchorLabel = eval.anchor.label,
+            anchorDiffPct = eval.anchor.diffPct,
+            atr = eval.atr,
+            atrDiff = eval.atrDiff,
+            atrPct = eval.atrPct,
+            swingSl = swingSlPrice,
+            ema20 = eval.ema20,
+            ema50 = eval.ema50,
+            ema100 = eval.ema100,
+            vwap1w = eval.vwap1w,
+            candleTimeIst = eval.candleTimeIst
+        )
+
+        listOf(
+            DmiSignalSetup(
+                symbol = symbol,
+                coinDcxPair = coinDcxPair,
+                currentPrice = liveClose,
+                timeframe = tf.uppercase(),
+                dmiStatus = eval.signalNames,
+                rsi = 0.0,
+                sl = swingSlPrice,
+                entryEma = anchorPrice,
+                emaPeriod = 20,
+                tpPrice = tpPrice,
+                calculatedSlPrice = swingSlPrice,
+                adx = eval.adx,
+                plusDi = eval.plusDi,
+                minusDi = eval.minusDi,
+                dayChangePercent = dayChangePercent,
+                matchedTimeframes = listOf(tf.uppercase()),
+                timeframeDetails = listOf(detail),
+                isConfluence = false,
+                signalCode = eval.signalCode,
+                anchorLabel = eval.anchor.label,
+                anchorDiffPct = eval.anchor.diffPct,
+                atr = eval.atr,
+                atrDiff = eval.atrDiff,
+                atrPct = eval.atrPct,
+                swingSl = swingSlPrice,
+                ema20 = eval.ema20,
+                ema50 = eval.ema50,
+                ema100 = eval.ema100,
+                vwap1w = eval.vwap1w,
+                candleTimeIst = eval.candleTimeIst,
+                isV2Signal = true
+            )
+        )
+
+        /*
+        // =========================================================================
+        // TEMPORARY COMMENT: Previous multi-timeframe DMI/RSI/ADX scanSymbol logic
+        // replaced by v2.py 15m formulas above.
+        // =========================================================================
         val tfDetails = mutableListOf<TimeframeSignalDetail>()
         var lastPrice = 0.0
 
@@ -786,6 +927,7 @@ class DmiScannerRepository(
             requireMultiTimeframeConfluence = config.requireMultiTimeframeConfluence,
             includePrimaryTimeframe = includePrimaryTimeframe
         )
+        */
     }
 
     fun addDiscoveredSignals(newSignals: List<DmiSignalSetup>) {

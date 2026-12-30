@@ -1,0 +1,1145 @@
+import requests
+import pandas as pd
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from openpyxl.utils import get_column_letter
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+BINANCE_URL = "https://fapi.binance.com/fapi/v1/klines"
+
+SYMBOL = "ZECUSDT"
+
+# EMA strategy timeframe
+INTERVAL = "1m"
+
+# ADX / DMI timeframe
+DMI_INTERVAL = "1m"
+
+TEST_DAYS = 1
+
+IST = ZoneInfo("Asia/Kolkata")
+
+EMA_20 = 20
+EMA_50 = 50
+EMA_100 = 100
+EMA_200 = 200
+
+ADX_PERIOD = 14
+RSI_PERIOD = 14
+
+STOP_LOSS_PERCENT = 1
+TAKE_PROFIT_PERCENT = 0.5
+
+FEE_PERCENT = 0.0
+SLIPPAGE_PERCENT = 0.0
+
+SL_FIRST_IF_BOTH_HIT = True
+
+# EMA100 slope filter
+USE_EMA_SLOPE_FILTER = True
+
+# Opposite-DI filter: avoid SHORT if +DI > 30, avoid LONG if -DI > 30
+USE_DI_FILTER = True
+MAX_DI_FOR_OPPOSITE_SIDE = 30.0
+
+# Entry filters (LONG RSI < 48, SHORT RSI <= 56, ADX >= 20)
+USE_ENTRY_FILTERS = False
+LONG_RSI_MAX = 48.0
+SHORT_RSI_MAX = 56.0
+MIN_ADX_5M = 20.0
+
+# Configurable filter thresholds for Filter_Summary evaluation
+FILTER_VALUES = {
+    "adx_low": 20.0,
+    "adx_high": 25.0,
+    "ema_gap_low_pct": 0.1,
+    "ema_gap_high_pct": 0.5,
+    "rsi_loose_long_max": 48.0,
+    "rsi_loose_short_max": 56.0,
+    "rsi_strict_long_max": 40.0,
+    "rsi_strict_short_min": 60.0,
+    "combined_min_adx": 25.0,
+    "combined_min_gap_pct": 0.3,
+}
+
+INTERVAL_MILLISECONDS = {
+    "1m": 60000,
+    "3m": 180000,
+    "5m": 300000,
+    "15m": 900000,
+    "30m": 1800000,
+    "1h": 3600000,
+    "2h": 7200000,
+    "4h": 14400000,
+    "1d": 86400000
+}
+
+if INTERVAL not in INTERVAL_MILLISECONDS:
+    raise ValueError("Unsupported EMA timeframe")
+
+if DMI_INTERVAL not in INTERVAL_MILLISECONDS:
+    raise ValueError("Unsupported DMI timeframe")
+
+CANDLE_MS = INTERVAL_MILLISECONDS[INTERVAL]
+DMI_CANDLE_MS = INTERVAL_MILLISECONDS[DMI_INTERVAL]
+
+
+# ============================================================
+# FETCH BINANCE CANDLES
+# ============================================================
+
+def fetch_candles(start_ms, end_ms, interval):
+
+    interval_ms = INTERVAL_MILLISECONDS[interval]
+
+    all_candles = []
+    current_start = start_ms
+
+    while current_start < end_ms:
+
+        params = {
+            "symbol": SYMBOL,
+            "interval": interval,
+            "startTime": current_start,
+            "endTime": end_ms,
+            "limit": 1500
+        }
+
+        response = requests.get(
+            BINANCE_URL,
+            params=params,
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        candles = response.json()
+
+        if not isinstance(candles, list):
+            raise RuntimeError(f"Binance API error: {candles}")
+
+        if not candles:
+            break
+
+        all_candles.extend(candles)
+
+        last_timestamp = int(candles[-1][0])
+        next_start = last_timestamp + interval_ms
+
+        if next_start <= current_start:
+            break
+
+        current_start = next_start
+        time.sleep(0.15)
+
+    if not all_candles:
+        raise RuntimeError(f"No {interval} candles received")
+
+    columns = [
+        "time", "open", "high", "low", "close",
+        "volume", "close_time", "quote_volume",
+        "trades", "taker_buy_volume",
+        "taker_buy_quote_volume", "ignore"
+    ]
+
+    df = pd.DataFrame(all_candles, columns=columns)
+
+    numeric_columns = [
+        "time", "open", "high", "low",
+        "close", "volume", "close_time"
+    ]
+
+    for col in numeric_columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df.dropna(subset=numeric_columns, inplace=True)
+    df.drop_duplicates(subset=["time"], inplace=True)
+    df.sort_values("time", inplace=True)
+    df.reset_index(drop=True, inplace=True)
+
+    # Remove incomplete candles
+    now_ms = int(time.time() * 1000)
+
+    df = df[df["close_time"] < now_ms].copy()
+    df.reset_index(drop=True, inplace=True)
+
+    df["datetime"] = pd.to_datetime(
+        df["time"],
+        unit="ms",
+        utc=True
+    ).dt.tz_convert(IST)
+
+    df["close_datetime"] = pd.to_datetime(
+        df["close_time"],
+        unit="ms",
+        utc=True
+    ).dt.tz_convert(IST)
+
+    return df
+
+
+# ============================================================
+# CALCULATE EMAs
+# ============================================================
+
+def calculate_emas(df):
+
+    df = df.copy()
+
+    for period in [EMA_20, EMA_50, EMA_100, EMA_200]:
+
+        df[f"EMA_{period}"] = df["close"].ewm(
+            span=period,
+            adjust=False
+        ).mean()
+
+    return df
+
+
+# ============================================================
+# CALCULATE 1M RSI
+# ============================================================
+
+def calculate_rsi(df, period=RSI_PERIOD):
+
+    df = df.copy()
+
+    delta = df["close"].diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta.clip(upper=0.0))
+
+    avg_gain = gain.ewm(
+        alpha=1 / period,
+        adjust=False,
+        min_periods=period
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / period,
+        adjust=False,
+        min_periods=period
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0.0, float("nan"))
+    rsi = 100 - (100 / (1 + rs))
+    rsi = rsi.where(avg_loss != 0.0, 100.0)
+    rsi = rsi.where((avg_gain != 0.0) | (avg_loss != 0.0), 50.0)
+    rsi = rsi.where(avg_gain.notna() & avg_loss.notna(), float("nan"))
+
+    df["RSI_1M"] = rsi
+
+    return df
+
+
+# ============================================================
+# CALCULATE ADX AND DMI
+# ============================================================
+
+def calculate_adx(df):
+
+    df = df.copy()
+
+    high = df["high"]
+    low = df["low"]
+    close = df["close"]
+
+    up_move = high.diff()
+    down_move = -low.diff()
+
+    plus_dm = up_move.where(
+        (up_move > down_move) & (up_move > 0),
+        0.0
+    )
+
+    minus_dm = down_move.where(
+        (down_move > up_move) & (down_move > 0),
+        0.0
+    )
+
+    tr = pd.concat(
+        [
+            high - low,
+            (high - close.shift()).abs(),
+            (low - close.shift()).abs()
+        ],
+        axis=1
+    ).max(axis=1)
+
+    atr = tr.ewm(
+        alpha=1 / ADX_PERIOD,
+        adjust=False,
+        min_periods=ADX_PERIOD
+    ).mean()
+
+    smoothed_plus_dm = plus_dm.ewm(
+        alpha=1 / ADX_PERIOD,
+        adjust=False,
+        min_periods=ADX_PERIOD
+    ).mean()
+
+    smoothed_minus_dm = minus_dm.ewm(
+        alpha=1 / ADX_PERIOD,
+        adjust=False,
+        min_periods=ADX_PERIOD
+    ).mean()
+
+    plus_di = 100 * smoothed_plus_dm / atr
+    minus_di = 100 * smoothed_minus_dm / atr
+
+    dx = 100 * (
+        (plus_di - minus_di).abs() /
+        (plus_di + minus_di).replace(0, float("nan"))
+    )
+
+    adx = dx.ewm(
+        alpha=1 / ADX_PERIOD,
+        adjust=False,
+        min_periods=ADX_PERIOD
+    ).mean()
+
+    df["PLUS_DI"] = plus_di
+    df["MINUS_DI"] = minus_di
+    df["ADX"] = adx
+
+    return df
+
+
+# ============================================================
+# ALIGN DMI INDICATORS WITH EMA TIMEFRAME
+# ============================================================
+
+def attach_dmi_indicators(ema_df, dmi_df):
+
+    ema_df = ema_df.copy()
+    dmi_df = dmi_df.copy()
+
+    # DMI candle becomes available after its close
+    dmi_df["available_time"] = dmi_df["close_time"] + 1
+
+    dmi_indicators = dmi_df[
+        ["available_time", "ADX", "PLUS_DI", "MINUS_DI"]
+    ].copy()
+
+    dmi_indicators.rename(
+        columns={
+            "ADX": "ADX_5M",
+            "PLUS_DI": "PLUS_DI_5M",
+            "MINUS_DI": "MINUS_DI_5M"
+        },
+        inplace=True
+    )
+
+    ema_df.sort_values("time", inplace=True)
+    dmi_indicators.sort_values("available_time", inplace=True)
+
+    merged = pd.merge_asof(
+        ema_df,
+        dmi_indicators,
+        left_on="time",
+        right_on="available_time",
+        direction="backward"
+    )
+
+    merged.drop(columns=["available_time"], inplace=True)
+    merged.reset_index(drop=True, inplace=True)
+
+    return merged
+
+
+# ============================================================
+# MARKET DIRECTION
+# ============================================================
+
+def get_market_direction(row):
+
+    bullish = (
+        row["EMA_20"] > row["EMA_100"] and
+        row["EMA_20"] > row["EMA_200"] and
+        row["EMA_50"] > row["EMA_100"] and
+        row["EMA_50"] > row["EMA_200"]
+    )
+
+    bearish = (
+        row["EMA_20"] < row["EMA_100"] and
+        row["EMA_20"] < row["EMA_200"] and
+        row["EMA_50"] < row["EMA_100"] and
+        row["EMA_50"] < row["EMA_200"]
+    )
+
+    if bullish:
+        return "LONG"
+
+    if bearish:
+        return "SHORT"
+
+    return None
+
+
+# ============================================================
+# EMA100 SLOPE FILTER
+# ============================================================
+
+def ema_slope_allows_trade(direction, previous_row, older_row):
+
+    if not USE_EMA_SLOPE_FILTER:
+        return True
+
+    current_ema100 = previous_row["EMA_100"]
+    older_ema100 = older_row["EMA_100"]
+
+    if pd.isna(current_ema100) or pd.isna(older_ema100):
+        return False
+
+    if direction == "LONG":
+        return current_ema100 > older_ema100
+
+    if direction == "SHORT":
+        return current_ema100 < older_ema100
+
+    return False
+
+
+# ============================================================
+# OPPOSITE DI FILTER
+# ============================================================
+
+def di_filter_allows_trade(direction, plus_di, minus_di):
+
+    if not USE_DI_FILTER:
+        return True
+
+    if pd.isna(plus_di) or pd.isna(minus_di):
+        return False
+
+    if direction == "SHORT" and plus_di > MAX_DI_FOR_OPPOSITE_SIDE:
+        return False
+
+    if direction == "LONG" and minus_di > MAX_DI_FOR_OPPOSITE_SIDE:
+        return False
+
+    return True
+
+
+# ============================================================
+# ENTRY FILTERS (RSI + ADX)
+# ============================================================
+
+def entry_filters_allow_trade(direction, rsi_value, adx_value):
+
+    if not USE_ENTRY_FILTERS:
+        return True
+
+    if pd.isna(rsi_value) or pd.isna(adx_value):
+        return False
+
+    if adx_value < MIN_ADX_5M:
+        return False
+
+    if direction == "LONG":
+        return rsi_value < LONG_RSI_MAX
+
+    if direction == "SHORT":
+        return rsi_value <= SHORT_RSI_MAX
+
+    return False
+
+
+# ============================================================
+# CREATE TRADE
+# ============================================================
+
+def create_trade(
+    direction,
+    entry,
+    timestamp,
+    ema_50_100_gap_pct,
+    rsi_value,
+    adx_value,
+    plus_di,
+    minus_di
+):
+
+    if direction == "LONG":
+
+        sl = entry * (1 - STOP_LOSS_PERCENT / 100)
+        tp = entry * (1 + TAKE_PROFIT_PERCENT / 100)
+
+    else:
+
+        sl = entry * (1 + STOP_LOSS_PERCENT / 100)
+        tp = entry * (1 - TAKE_PROFIT_PERCENT / 100)
+
+    return {
+        "direction": direction,
+        "entry_time": timestamp,
+        "entry": entry,
+        "ema_50_100_gap_pct": ema_50_100_gap_pct,
+        "rsi_1m": rsi_value,
+        "adx": adx_value,
+        "+DI": plus_di,
+        "-DI": minus_di,
+        "sl": sl,
+        "tp": tp,
+        "exit": None,
+        "exit_reason": None,
+        "net_pnl_percent": None
+    }
+
+
+# ============================================================
+# CHECK SL / TP
+# ============================================================
+
+def check_exit(trade, row):
+
+    if trade["direction"] == "LONG":
+
+        sl_hit = row["low"] <= trade["sl"]
+        tp_hit = row["high"] >= trade["tp"]
+
+    else:
+
+        sl_hit = row["high"] >= trade["sl"]
+        tp_hit = row["low"] <= trade["tp"]
+
+    if sl_hit and tp_hit:
+
+        if SL_FIRST_IF_BOTH_HIT:
+            return trade["sl"], "SL"
+
+        return trade["tp"], "TP"
+
+    if sl_hit:
+        return trade["sl"], "SL"
+
+    if tp_hit:
+        return trade["tp"], "TP"
+
+    return None, None
+
+
+# ============================================================
+# CALCULATE PNL
+# ============================================================
+
+def calculate_pnl(trade, exit_price):
+
+    entry = trade["entry"]
+
+    if trade["direction"] == "LONG":
+        gross_pnl = ((exit_price - entry) / entry) * 100
+    else:
+        gross_pnl = ((entry - exit_price) / entry) * 100
+
+    total_cost = 2 * FEE_PERCENT + 2 * SLIPPAGE_PERCENT
+
+    return gross_pnl - total_cost
+
+
+# ============================================================
+# EMA BACKTEST ENGINE
+# ============================================================
+
+def run_ema_backtest(df, ema_period, test_start):
+
+    trades = []
+    active_trade = None
+
+    ema_column = f"EMA_{ema_period}"
+
+    for i in range(2, len(df)):
+
+        row = df.iloc[i]
+        previous_row = df.iloc[i - 1]
+        older_row = df.iloc[i - 2]
+
+        timestamp = row["datetime"]
+
+        if timestamp < test_start:
+            continue
+
+        # Manage existing trade first
+        if active_trade is not None:
+
+            exit_price, exit_reason = check_exit(
+                active_trade,
+                row
+            )
+
+            if exit_price is not None:
+
+                active_trade["exit"] = exit_price
+                active_trade["exit_reason"] = exit_reason
+
+                active_trade["net_pnl_percent"] = calculate_pnl(
+                    active_trade,
+                    exit_price
+                )
+
+                trades.append(active_trade)
+                active_trade = None
+
+            continue
+
+        # Direction from previous completed EMA candle
+        direction = get_market_direction(previous_row)
+
+        if direction is None:
+            continue
+
+        # EMA100 slope filter
+        if not ema_slope_allows_trade(
+            direction,
+            previous_row,
+            older_row
+        ):
+            continue
+
+        # Entry at previous completed candle EMA
+        entry_price = float(previous_row[ema_column])
+
+        # Current candle must touch EMA
+        touched = (
+            row["low"] <= entry_price <= row["high"]
+        )
+
+        if not touched:
+            continue
+
+        # Signed gap between EMA50 and EMA100 in % (relative to EMA100)
+        ema_50 = previous_row["EMA_50"]
+        ema_100 = previous_row["EMA_100"]
+        ema_50_100_gap_pct = (
+            ((ema_50 - ema_100) / ema_100) * 100
+            if pd.notna(ema_50) and pd.notna(ema_100) and ema_100 != 0
+            else float("nan")
+        )
+
+        # Latest completed RSI and ADX/DMI values
+        rsi_value = previous_row["RSI_1M"]
+        adx_value = row["ADX_5M"]
+        plus_di = row["PLUS_DI_5M"]
+        minus_di = row["MINUS_DI_5M"]
+
+        if (
+            pd.isna(adx_value) or
+            pd.isna(plus_di) or
+            pd.isna(minus_di)
+        ):
+            continue
+
+        if not di_filter_allows_trade(
+            direction,
+            plus_di,
+            minus_di
+        ):
+            continue
+
+        if not entry_filters_allow_trade(
+            direction,
+            rsi_value,
+            adx_value
+        ):
+            continue
+
+        active_trade = create_trade(
+            direction,
+            entry_price,
+            timestamp,
+            ema_50_100_gap_pct,
+            rsi_value,
+            adx_value,
+            plus_di,
+            minus_di
+        )
+
+    # Mark remaining open trade at end
+    if active_trade is not None:
+
+        last_row = df.iloc[-1]
+        last_price = float(last_row["close"])
+
+        active_trade["exit"] = last_price
+        active_trade["exit_reason"] = "OPEN_AT_END"
+
+        active_trade["net_pnl_percent"] = calculate_pnl(
+            active_trade,
+            last_price
+        )
+
+        trades.append(active_trade)
+
+    return trades
+
+
+# ============================================================
+# FILTER SUMMARY BUILDER (EXISTING LOGIC + CANDIDATE FILTERS)
+# ============================================================
+
+def build_filter_summary(ema100_trades, ema200_trades, filter_cfg=FILTER_VALUES):
+
+    logic_rows = [
+        {
+            "Section": "Existing Logic",
+            "Filter / Rule": "EMA Stack Direction",
+            "Status": "ACTIVE",
+            "Condition": "LONG if EMA20,EMA50 > EMA100,EMA200; SHORT if EMA20,EMA50 < EMA100,EMA200",
+            "Notes": "Evaluated on previous completed candle"
+        },
+        {
+            "Section": "Existing Logic",
+            "Filter / Rule": "EMA100 Slope",
+            "Status": "ON" if USE_EMA_SLOPE_FILTER else "OFF",
+            "Condition": "LONG: EMA100[t-1] > EMA100[t-2]; SHORT: EMA100[t-1] < EMA100[t-2]",
+            "Notes": "Blocks counter-sloping EMA100"
+        },
+        {
+            "Section": "Existing Logic",
+            "Filter / Rule": "Opposite DI Cap",
+            "Status": "ON" if USE_DI_FILTER else "OFF",
+            "Condition": f"No SHORT if +DI > {MAX_DI_FOR_OPPOSITE_SIDE}; No LONG if -DI > {MAX_DI_FOR_OPPOSITE_SIDE}",
+            "Notes": "Uses aligned DMI candle"
+        },
+        {
+            "Section": "Existing Logic",
+            "Filter / Rule": "EMA Touch Entry",
+            "Status": "ACTIVE",
+            "Condition": f"low <= EMA_prev <= high; SL/TP = +/-{STOP_LOSS_PERCENT}%",
+            "Notes": f"SL_FIRST_IF_BOTH_HIT={SL_FIRST_IF_BOTH_HIT}, fee={FEE_PERCENT}%, slip={SLIPPAGE_PERCENT}%"
+        },
+        {
+            "Section": "Existing Logic",
+            "Filter / Rule": "Entry Filters Toggle",
+            "Status": "ON" if USE_ENTRY_FILTERS else "OFF",
+            "Condition": f"ADX >= {MIN_ADX_5M}, LONG RSI < {LONG_RSI_MAX}, SHORT RSI <= {SHORT_RSI_MAX}",
+            "Notes": "Currently disabled in code"
+        }
+    ]
+    logic_df = pd.DataFrame(logic_rows)
+
+    adx_low = filter_cfg["adx_low"]
+    adx_high = filter_cfg["adx_high"]
+    gap_low = filter_cfg["ema_gap_low_pct"]
+    gap_high = filter_cfg["ema_gap_high_pct"]
+    rsi_l_long = filter_cfg["rsi_loose_long_max"]
+    rsi_l_short = filter_cfg["rsi_loose_short_max"]
+    rsi_s_long = filter_cfg["rsi_strict_long_max"]
+    rsi_s_short = filter_cfg["rsi_strict_short_min"]
+    comb_adx = filter_cfg["combined_min_adx"]
+    comb_gap = filter_cfg["combined_min_gap_pct"]
+
+    def eval_candidates(trades, label):
+        if not trades:
+            return []
+        df = pd.DataFrame(trades)
+        closed = df[df["exit_reason"] != "OPEN_AT_END"].copy()
+        if closed.empty:
+            return []
+
+        base_sl = int((closed["net_pnl_percent"] <= 0).sum())
+        base_tp = int((closed["net_pnl_percent"] > 0).sum())
+        abs_gap = closed["ema_50_100_gap_pct"].abs()
+
+        candidates = [
+            ("Baseline (Current)", pd.Series(True, index=closed.index)),
+            (f"ADX >= {adx_low:g}", closed["adx"] >= adx_low),
+            (f"ADX >= {adx_high:g}", closed["adx"] >= adx_high),
+            (f"|EMA50-100 gap| >= {gap_low:g}%", abs_gap >= gap_low),
+            (f"|EMA50-100 gap| >= {gap_high:g}%", abs_gap >= gap_high),
+            (
+                f"RSI LONG < {rsi_l_long:g} / SHORT <= {rsi_l_short:g}",
+                ((closed["direction"] == "LONG") & (closed["rsi_1m"] < rsi_l_long))
+                | ((closed["direction"] == "SHORT") & (closed["rsi_1m"] <= rsi_l_short)),
+            ),
+            (
+                f"RSI LONG < {rsi_s_long:g} / SHORT > {rsi_s_short:g}",
+                ((closed["direction"] == "LONG") & (closed["rsi_1m"] < rsi_s_long))
+                | ((closed["direction"] == "SHORT") & (closed["rsi_1m"] > rsi_s_short)),
+            ),
+            (
+                f"ADX >= {comb_adx:g} + |gap| >= {comb_gap:g}%",
+                (closed["adx"] >= comb_adx) & (abs_gap >= comb_gap),
+            ),
+        ]
+
+        out = []
+        for name, mask in candidates:
+            sub = closed[mask.fillna(False)]
+            n = len(sub)
+            tp = int((sub["net_pnl_percent"] > 0).sum()) if n else 0
+            sl = n - tp
+            wr = round(tp / n * 100, 2) if n else 0.0
+            pnl = round(float(sub["net_pnl_percent"].sum()), 4) if n else 0.0
+            out.append({
+                "Strategy": label,
+                "Filter": name,
+                "Mode": "Combined" if "+" in name else "Single",
+                "Trades": n,
+                "TP": tp,
+                "SL": sl,
+                "SL Cut": f"{base_sl - sl}/{base_sl}",
+                "TP Cut": f"{base_tp - tp}/{base_tp}",
+                "Win Rate %": wr,
+                "Net P&L %": pnl
+            })
+        return out
+
+    perf_rows = eval_candidates(ema100_trades, "EMA100") + eval_candidates(ema200_trades, "EMA200")
+    perf_df = pd.DataFrame(perf_rows)
+    return logic_df, perf_df
+
+
+# ============================================================
+# DISPLAY RESULTS
+# ============================================================
+
+def show_results(trades, ema_name):
+
+    print("\n" + "=" * 135)
+    print(f"                    {ema_name} STRATEGY RESULTS")
+    print("=" * 135)
+
+    if not trades:
+        print("\nNo trades found.")
+        return
+
+    results = pd.DataFrame(trades)
+
+    closed = results[
+        results["exit_reason"] != "OPEN_AT_END"
+    ]
+
+    wins = (closed["net_pnl_percent"] > 0).sum()
+    losses = (closed["net_pnl_percent"] <= 0).sum()
+
+    win_rate = (
+        wins / len(closed) * 100
+        if len(closed) else 0
+    )
+
+    total_pnl = closed["net_pnl_percent"].sum()
+
+    average_pnl = (
+        closed["net_pnl_percent"].mean()
+        if len(closed) else 0
+    )
+
+    print(f"\nEMA timeframe      : {INTERVAL}")
+    print(f"RSI timeframe      : {INTERVAL}")
+    print(f"ADX/DMI timeframe  : {DMI_INTERVAL}")
+    print(f"EMA slope filter   : {'ON' if USE_EMA_SLOPE_FILTER else 'OFF'}")
+    print(
+        f"DI filter          : "
+        f"{'ON (no SHORT if +DI > ' + str(MAX_DI_FOR_OPPOSITE_SIDE) + ', no LONG if -DI > ' + str(MAX_DI_FOR_OPPOSITE_SIDE) + ')' if USE_DI_FILTER else 'OFF'}"
+    )
+    print(
+        f"Entry filters      : "
+        f"{'ON (LONG RSI < ' + str(LONG_RSI_MAX) + ', SHORT RSI <= ' + str(SHORT_RSI_MAX) + ', ADX >= ' + str(MIN_ADX_5M) + ')' if USE_ENTRY_FILTERS else 'OFF'}"
+    )
+    print(f"Total trades       : {len(results)}")
+    print(f"Closed trades      : {len(closed)}")
+    print(f"Open trades        : {len(results) - len(closed)}")
+    print(f"Winning trades     : {wins}")
+    print(f"Losing trades      : {losses}")
+    print(f"Win rate           : {win_rate:.2f}%")
+    print(f"Net P&L            : {total_pnl:.4f}%")
+    print(f"Average P&L        : {average_pnl:.4f}%")
+
+    print("\n" + "-" * 135)
+    print(f"                    {ema_name} TRADE DETAILS")
+    print("-" * 135)
+
+    display_columns = [
+        "direction",
+        "entry_time",
+        "entry",
+        "ema_50_100_gap_pct",
+        "rsi_1m",
+        "adx",
+        "+DI",
+        "-DI",
+        "sl",
+        "tp",
+        "exit",
+        "exit_reason",
+        "net_pnl_percent"
+    ]
+
+    def fmt_float(fmt):
+        return lambda x: "N/A" if pd.isna(x) else fmt.format(x)
+
+    print(
+        results[display_columns].to_string(
+            index=False,
+            formatters={
+                "entry": fmt_float("{:.6f}"),
+                "ema_50_100_gap_pct": fmt_float("{:.4f}"),
+                "rsi_1m": fmt_float("{:.2f}"),
+                "adx": fmt_float("{:.2f}"),
+                "+DI": fmt_float("{:.2f}"),
+                "-DI": fmt_float("{:.2f}"),
+                "sl": fmt_float("{:.6f}"),
+                "tp": fmt_float("{:.6f}"),
+                "exit": fmt_float("{:.6f}"),
+                "net_pnl_percent": fmt_float("{:.4f}")
+            }
+        )
+    )
+
+
+# ============================================================
+# SAVE RESULTS TO EXCEL
+# ============================================================
+
+def format_excel_sheet(ws, df, number_formats=None):
+
+    max_row = max(ws.max_row, 1)
+    max_col = max(ws.max_column, 1)
+
+    last_col_letter = get_column_letter(max_col)
+    ws.auto_filter.ref = f"A1:{last_col_letter}{max_row}"
+    ws.freeze_panes = "A2"
+
+    if number_formats:
+        for col_idx, col_name in enumerate(df.columns, start=1):
+            num_fmt = number_formats.get(col_name)
+            if num_fmt:
+                for row_idx in range(2, max_row + 1):
+                    cell = ws.cell(row=row_idx, column=col_idx)
+                    if cell.value is not None:
+                        cell.number_format = num_fmt
+
+    for col_idx, col_name in enumerate(df.columns, start=1):
+        header_len = len(str(col_name))
+        max_val_len = 0
+        for row_idx in range(2, max_row + 1):
+            val = ws.cell(row=row_idx, column=col_idx).value
+            if val is None:
+                continue
+            if hasattr(val, "strftime"):
+                val_str = val.strftime("%Y-%m-%d %H:%M:%S")
+            elif isinstance(val, float):
+                val_str = f"{val:.6f}"
+            else:
+                val_str = str(val)
+            if len(val_str) > max_val_len:
+                max_val_len = len(val_str)
+        ws.column_dimensions[get_column_letter(col_idx)].width = max(header_len, max_val_len) + 5
+
+
+def save_results_to_excel(ema100_trades, ema200_trades, comparison, logic_df, perf_df, filename):
+
+    columns = [
+        "direction", "entry_time", "day", "entry", "ema_50_100_gap_pct",
+        "rsi_1m", "adx", "+DI", "-DI", "sl", "tp", "exit",
+        "exit_reason", "net_pnl_percent"
+    ]
+
+    def prepare_df(trades):
+        if not trades:
+            return pd.DataFrame(columns=columns)
+
+        df = pd.DataFrame(trades).copy()
+
+        if "entry_time" in df.columns and pd.api.types.is_datetime64_any_dtype(df["entry_time"]):
+            df["day"] = df["entry_time"].dt.strftime("%a")
+            df["entry_time"] = df["entry_time"].dt.tz_localize(None)
+        else:
+            df["day"] = ""
+
+        return df.reindex(columns=columns)
+
+    df_100 = prepare_df(ema100_trades)
+    df_200 = prepare_df(ema200_trades)
+
+    trade_formats = {
+        "entry_time": "yyyy-mm-dd hh:mm:ss",
+        "entry": "0.000000",
+        "ema_50_100_gap_pct": "0.0000",
+        "rsi_1m": "0.00",
+        "adx": "0.00",
+        "+DI": "0.00",
+        "-DI": "0.00",
+        "sl": "0.000000",
+        "tp": "0.000000",
+        "exit": "0.000000",
+        "net_pnl_percent": "0.0000"
+    }
+
+    comparison_formats = {
+        "Win Rate %": "0.00",
+        "Net P&L %": "0.0000"
+    }
+
+    perf_formats = {
+        "Win Rate %": "0.00",
+        "Net P&L %": "0.0000"
+    }
+
+    with pd.ExcelWriter(filename, engine="openpyxl") as writer:
+        comparison.to_excel(writer, sheet_name="Comparison", index=False)
+        df_100.to_excel(writer, sheet_name="EMA100", index=False)
+        df_200.to_excel(writer, sheet_name="EMA200", index=False)
+        logic_df.to_excel(writer, sheet_name="Filter_Summary", index=False, startrow=0)
+        perf_df.to_excel(writer, sheet_name="Filter_Summary", index=False, startrow=len(logic_df) + 3)
+
+        format_excel_sheet(writer.sheets["Comparison"], comparison, comparison_formats)
+        format_excel_sheet(writer.sheets["EMA100"], df_100, trade_formats)
+        format_excel_sheet(writer.sheets["EMA200"], df_200, trade_formats)
+        format_excel_sheet(writer.sheets["Filter_Summary"], perf_df, perf_formats)
+
+    print(f"\nResults saved to Excel: {filename}")
+
+
+# ============================================================
+# MAIN PROGRAM
+# ============================================================
+
+def main():
+
+    print("\nStarting Binance EMA Backtest...")
+
+    end_time = datetime.now(IST)
+    test_start = end_time - timedelta(days=TEST_DAYS)
+
+    ema_warmup = EMA_200 * 5
+    dmi_warmup = ADX_PERIOD * 10
+
+    ema_fetch_start = (
+        test_start -
+        timedelta(milliseconds=ema_warmup * CANDLE_MS)
+    )
+
+    dmi_fetch_start = (
+        test_start -
+        timedelta(milliseconds=dmi_warmup * DMI_CANDLE_MS)
+    )
+
+    fetch_start = min(
+        ema_fetch_start,
+        dmi_fetch_start
+    )
+
+    print("\nSymbol             :", SYMBOL)
+    print("EMA timeframe      :", INTERVAL)
+    print("RSI timeframe      :", INTERVAL)
+    print("ADX/DMI timeframe  :", DMI_INTERVAL)
+    print("Backtest period    :", TEST_DAYS, "day(s)")
+    print("Timezone           : IST")
+    print("SL                 :", STOP_LOSS_PERCENT, "%")
+    print("TP                 :", TAKE_PROFIT_PERCENT, "%")
+    print("RSI period         :", RSI_PERIOD)
+    print("ADX/DMI period     :", ADX_PERIOD)
+    print("EMA100 slope filter:", USE_EMA_SLOPE_FILTER)
+    print("DI filter          :", USE_DI_FILTER)
+    print("Entry filters      :", USE_ENTRY_FILTERS)
+    print("Filter values      :", FILTER_VALUES)
+
+    print("\nDownloading EMA candles...")
+
+    ema_df = fetch_candles(
+        int(fetch_start.timestamp() * 1000),
+        int(end_time.timestamp() * 1000),
+        INTERVAL
+    )
+
+    print(f"Downloading {DMI_INTERVAL} ADX/DMI candles...")
+
+    dmi_df = fetch_candles(
+        int(fetch_start.timestamp() * 1000),
+        int(end_time.timestamp() * 1000),
+        DMI_INTERVAL
+    )
+
+    print("EMA candles        :", len(ema_df))
+    print(f"{DMI_INTERVAL} DMI candles     :", len(dmi_df))
+
+    if len(ema_df) < EMA_200 * 2:
+        raise RuntimeError("Insufficient EMA candles")
+
+    if len(dmi_df) < ADX_PERIOD * 3:
+        raise RuntimeError(f"Insufficient {DMI_INTERVAL} DMI candles")
+
+    print("\nCalculating EMAs and 1m RSI...")
+    ema_df = calculate_emas(ema_df)
+    ema_df = calculate_rsi(ema_df)
+
+    print(f"Calculating {DMI_INTERVAL} ADX/DMI...")
+    dmi_df = calculate_adx(dmi_df)
+
+    print(f"Aligning completed {DMI_INTERVAL} indicators...")
+
+    df = attach_dmi_indicators(
+        ema_df,
+        dmi_df
+    )
+
+    print("\nRunning EMA100 backtest...")
+    ema100_trades = run_ema_backtest(df, 100, test_start)
+    show_results(ema100_trades, "EMA100")
+
+    print("\nRunning EMA200 backtest...")
+    ema200_trades = run_ema_backtest(df, 200, test_start)
+    show_results(ema200_trades, "EMA200")
+
+    def get_stats(trades):
+        closed = [t for t in trades if t["exit_reason"] != "OPEN_AT_END"]
+        wins = sum(t["net_pnl_percent"] > 0 for t in closed)
+        losses = len(closed) - wins
+        win_rate = (wins / len(closed) * 100) if closed else 0
+        pnl = sum(t["net_pnl_percent"] for t in closed)
+        return len(trades), wins, losses, win_rate, pnl
+
+    stats100 = get_stats(ema100_trades)
+    stats200 = get_stats(ema200_trades)
+
+    print("\n" + "=" * 85)
+    print("                     EMA COMPARISON")
+    print("=" * 85)
+
+    comparison = pd.DataFrame([
+        {
+            "Strategy": "EMA100",
+            "Trades": stats100[0],
+            "Wins": stats100[1],
+            "Losses": stats100[2],
+            "Win Rate %": round(stats100[3], 2),
+            "Net P&L %": round(stats100[4], 4)
+        },
+        {
+            "Strategy": "EMA200",
+            "Trades": stats200[0],
+            "Wins": stats200[1],
+            "Losses": stats200[2],
+            "Win Rate %": round(stats200[3], 2),
+            "Net P&L %": round(stats200[4], 4)
+        }
+    ])
+
+    print(comparison.to_string(index=False))
+
+    logic_df, perf_df = build_filter_summary(ema100_trades, ema200_trades, FILTER_VALUES)
+
+    print("\n" + "=" * 120)
+    print("                     EXISTING LOGIC & FILTER SUMMARY")
+    print("=" * 120)
+    print(logic_df.to_string(index=False))
+    print("\n" + perf_df.to_string(index=False))
+
+    timestamp_str = end_time.strftime("%Y%m%d_%H%M%S")
+    excel_filename = f"{SYMBOL}_backtest_{timestamp_str}.xlsx"
+    save_results_to_excel(ema100_trades, ema200_trades, comparison, logic_df, perf_df, excel_filename)
+
+    print("\nBacktest completed successfully.")
+
+
+# ============================================================
+# EXECUTION
+# ============================================================
+
+if __name__ == "__main__":
+    main()

@@ -76,8 +76,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.AutoGraph
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.CurrencyBitcoin
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -85,8 +89,13 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.runtime.saveable.rememberSaveable
+import com.example.data.engine.TrailingSlEngine
+import com.example.ui.btc.BtcScannerScreen
+import com.example.ui.btc.BtcScannerViewModel
 import com.example.ui.scanner.DmiScannerScreen
 import com.example.ui.scanner.DmiScannerViewModel
+import com.example.ui.zec.ZecStrategyScreen
+import com.example.ui.zec.ZecStrategyViewModel
 import com.example.data.model.ActivityLog
 import com.example.data.model.TrailingConfig
 import com.example.data.model.TrailingSlPlan
@@ -107,21 +116,32 @@ import com.example.ui.theme.TextTertiaryDark
 
 enum class AnuNavigationTab {
     TRAILING_POSITIONS,
-    DMI_SCANNER
+    DMI_SCANNER,
+    BTC_SCANNER,
+    ZEC_STRATEGY
 }
 
 @Composable
 fun AnuApp(
     viewModel: AnuViewModel,
-    scannerViewModel: DmiScannerViewModel? = null
+    scannerViewModel: DmiScannerViewModel? = null,
+    btcViewModel: BtcScannerViewModel? = null,
+    zecViewModel: ZecStrategyViewModel? = null
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by rememberSaveable { mutableStateOf(AnuNavigationTab.TRAILING_POSITIONS) }
 
     val actualScannerVm = scannerViewModel ?: androidx.lifecycle.viewmodel.compose.viewModel<DmiScannerViewModel>()
+    val actualBtcVm = btcViewModel ?: androidx.lifecycle.viewmodel.compose.viewModel<BtcScannerViewModel>()
+    val actualZecVm = zecViewModel ?: androidx.lifecycle.viewmodel.compose.viewModel<ZecStrategyViewModel>()
     val scannerState by actualScannerVm.uiState.collectAsState()
+    val btcStatus by actualBtcVm.status.collectAsState()
+    val zecConfig by actualZecVm.config.collectAsState()
+    val zecStatus by actualZecVm.status.collectAsState()
     val isBackgroundEnabled by actualScannerVm.isBackgroundEnabled.collectAsState()
+    val btcSignalBadgeCount = listOfNotNull(btcStatus.latest1d, btcStatus.latest4h).count { it.hasSignal }
+    val zecHasBadge = zecStatus.activeOrder != null || zecStatus.hasOpenPosition || zecStatus.latestEval?.hasSignal == true
 
     LaunchedEffect(uiState.snackbarMessage) {
         uiState.snackbarMessage?.let {
@@ -151,6 +171,19 @@ fun AnuApp(
                         isBackgroundEnabled = isBackgroundEnabled,
                         onToggleBackground = { actualScannerVm.setBackgroundServiceEnabled(it) },
                         onOpenScheduleSettings = { actualScannerVm.setShowScheduleSettings(true) }
+                    )
+                }
+                AnuNavigationTab.BTC_SCANNER -> {
+                    BtcTopBar(
+                        isBackgroundEnabled = isBackgroundEnabled,
+                        onToggleBackground = { actualBtcVm.setBackgroundServiceEnabled(it) }
+                    )
+                }
+                AnuNavigationTab.ZEC_STRATEGY -> {
+                    ZecTopBar(
+                        emaPeriod = zecConfig.targetEmaPeriod,
+                        isBackgroundEnabled = isBackgroundEnabled,
+                        onToggleBackground = { actualZecVm.setBackgroundServiceEnabled(it) }
                     )
                 }
             }
@@ -217,6 +250,64 @@ fun AnuApp(
                         unselectedTextColor = TextTertiaryDark
                     )
                 )
+
+                NavigationBarItem(
+                    selected = currentTab == AnuNavigationTab.BTC_SCANNER,
+                    onClick = { currentTab = AnuNavigationTab.BTC_SCANNER },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (btcSignalBadgeCount > 0) {
+                                    Badge(
+                                        containerColor = AmberGold,
+                                        contentColor = ObsidianDark
+                                    ) {
+                                        Text(btcSignalBadgeCount.toString(), fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.CurrencyBitcoin, contentDescription = "BTC 1D and 4H Scanner")
+                        }
+                    },
+                    label = { Text("BTC", fontWeight = FontWeight.SemiBold, fontSize = 11.sp) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = AmberGold,
+                        selectedTextColor = AmberGold,
+                        indicatorColor = AmberGold.copy(alpha = 0.15f),
+                        unselectedIconColor = TextTertiaryDark,
+                        unselectedTextColor = TextTertiaryDark
+                    )
+                )
+
+                NavigationBarItem(
+                    selected = currentTab == AnuNavigationTab.ZEC_STRATEGY,
+                    onClick = { currentTab = AnuNavigationTab.ZEC_STRATEGY },
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (zecHasBadge) {
+                                    Badge(
+                                        containerColor = EmeraldNeon,
+                                        contentColor = ObsidianDark
+                                    ) {
+                                        Text("!", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.AutoGraph, contentDescription = "ZEC 100EMA Strategy")
+                        }
+                    },
+                    label = { Text("ZEC", fontWeight = FontWeight.SemiBold, fontSize = 11.sp) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = EmeraldNeon,
+                        selectedTextColor = EmeraldNeon,
+                        indicatorColor = EmeraldNeon.copy(alpha = 0.15f),
+                        unselectedIconColor = TextTertiaryDark,
+                        unselectedTextColor = TextTertiaryDark
+                    )
+                )
             }
         }
     ) { paddingValues ->
@@ -224,6 +315,18 @@ fun AnuApp(
             AnuNavigationTab.DMI_SCANNER -> {
                 DmiScannerScreen(
                     viewModel = actualScannerVm,
+                    modifier = Modifier.padding(paddingValues)
+                )
+            }
+            AnuNavigationTab.BTC_SCANNER -> {
+                BtcScannerScreen(
+                    viewModel = actualBtcVm,
+                    modifier = Modifier.padding(paddingValues)
+                )
+            }
+            AnuNavigationTab.ZEC_STRATEGY -> {
+                ZecStrategyScreen(
+                    viewModel = actualZecVm,
                     modifier = Modifier.padding(paddingValues)
                 )
             }
@@ -276,27 +379,62 @@ fun AnuApp(
                     )
                 }
 
-                // Section Header
+                // Section Header + quick Blocked Coins / Skip SL chip
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "OPEN POSITIONS (${uiState.filteredPlans.size})",
-                            color = TextSecondaryDark,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
-                            letterSpacing = 1.sp
-                        )
-                        if (uiState.isAutoTrailing) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "● Auto-Trailing Active",
-                                color = EmeraldNeon,
+                                text = "OPEN POSITIONS (${uiState.filteredPlans.size})",
+                                color = TextSecondaryDark,
+                                fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
+                                letterSpacing = 1.sp
                             )
+                            if (uiState.isAutoTrailing) {
+                                Text(
+                                    text = "● Auto-Trailing Active",
+                                    color = EmeraldNeon,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        val blockedCount = uiState.config.excludedSymbols.size
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (blockedCount > 0) AmberGold.copy(alpha = 0.16f) else SurfaceVariantDark,
+                            border = BorderStroke(
+                                1.dp,
+                                if (blockedCount > 0) AmberGold.copy(alpha = 0.6f) else CardBorderDark
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { viewModel.setShowSettings(true) }
+                                .testTag("open_sl_blocklist_chip")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Block,
+                                    contentDescription = "Blocked coins for trailing SL",
+                                    tint = if (blockedCount > 0) AmberGold else TextSecondaryDark,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = if (blockedCount > 0) "Skip SL ($blockedCount)" else "Block SL",
+                                    color = if (blockedCount > 0) AmberGold else TextSecondaryDark,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -337,9 +475,10 @@ fun AnuApp(
         SettingsDialog(
             currentApiKey = uiState.apiKey,
             currentApiSecret = uiState.apiSecret,
+            currentProxyUrl = uiState.proxyUrl,
             currentConfig = uiState.config,
             onDismiss = { viewModel.setShowSettings(false) },
-            onSaveCredentials = { key, secret -> viewModel.saveApiCredentials(key, secret) },
+            onSaveCredentials = { key, secret, proxyUrl -> viewModel.saveApiCredentials(key, secret, proxyUrl) },
             onSaveConfig = { config -> viewModel.saveConfig(config) }
         )
     }
@@ -363,12 +502,15 @@ fun AnuTopBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(38.dp)
+                    .size(34.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(EmeraldDark)
                     .border(1.dp, EmeraldNeon.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
@@ -378,17 +520,18 @@ fun AnuTopBar(
                     imageVector = Icons.Default.Security,
                     contentDescription = "Shield",
                     tint = EmeraldNeon,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "Anu",
                         color = TextPrimaryDark,
-                        fontSize = 20.sp,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Black,
-                        letterSpacing = 0.5.sp
+                        letterSpacing = 0.4.sp,
+                        maxLines = 1
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Box(
@@ -399,9 +542,11 @@ fun AnuTopBar(
                     )
                 }
                 Text(
-                    text = "CoinDCX Trailing SL Manager",
+                    text = "CoinDCX Trailing SL",
                     color = TextTertiaryDark,
-                    fontSize = 11.sp
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -443,7 +588,8 @@ fun AnuTopBar(
                 Icon(
                     imageVector = Icons.Default.Settings,
                     contentDescription = "Settings",
-                    tint = TextSecondaryDark
+                    tint = TextPrimaryDark,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
@@ -501,6 +647,9 @@ fun ScannerTopBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -510,18 +659,22 @@ fun ScannerTopBar(
                 tint = CyanAccent,
                 modifier = Modifier.size(20.dp)
             )
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Anu Signals",
                     color = TextPrimaryDark,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Black,
-                    letterSpacing = 0.3.sp
+                    letterSpacing = 0.3.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "CoinDCX Futures DMI Scanner",
+                    text = "CoinDCX DMI Scanner",
                     color = TextTertiaryDark,
-                    fontSize = 11.sp
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -542,12 +695,121 @@ fun ScannerTopBar(
             ) {
                 Icon(
                     imageVector = Icons.Default.Settings,
-                    contentDescription = "Scanner and Schedule Settings",
-                    tint = TextSecondaryDark,
-                    modifier = Modifier.size(20.dp)
+                    contentDescription = "Scanner Settings",
+                    tint = TextPrimaryDark,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
+    }
+}
+
+@Composable
+fun BtcTopBar(
+    isBackgroundEnabled: Boolean,
+    onToggleBackground: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.CurrencyBitcoin,
+                contentDescription = "BTC Scanner",
+                tint = AmberGold,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "BTC 1D • 4H",
+                    color = TextPrimaryDark,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.3.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "BTCUSDT V2 Monitor & Loud Alert",
+                    color = TextTertiaryDark,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        BackgroundServiceToggleChip(
+            isEnabled = isBackgroundEnabled,
+            labelPrefix = "BG",
+            onToggle = onToggleBackground
+        )
+    }
+}
+
+@Composable
+fun ZecTopBar(
+    emaPeriod: Int = 100,
+    isBackgroundEnabled: Boolean,
+    onToggleBackground: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoGraph,
+                contentDescription = "ZEC EMA$emaPeriod",
+                tint = EmeraldNeon,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "ZEC ${emaPeriod}EMA",
+                    color = TextPrimaryDark,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.3.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "1m Limit Auto-Order with TP & SL",
+                    color = TextTertiaryDark,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        BackgroundServiceToggleChip(
+            isEnabled = isBackgroundEnabled,
+            labelPrefix = "BG",
+            onToggle = onToggleBackground
+        )
     }
 }
 
@@ -1092,13 +1354,22 @@ fun PositionCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Per-Position Auto-Update SL Switch
+            // Per-Position Auto-Update SL Switch (or Excluded banner)
+            val isExcluded = plan.isExcludedFromTrailing || plan.status == TrailingStatus.EXCLUDED
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = if (plan.isAutoSlEnabled) EmeraldDark.copy(alpha = 0.22f) else SurfaceVariantDark.copy(alpha = 0.6f),
+                color = when {
+                    isExcluded -> AmberGold.copy(alpha = 0.12f)
+                    plan.isAutoSlEnabled -> EmeraldDark.copy(alpha = 0.22f)
+                    else -> SurfaceVariantDark.copy(alpha = 0.6f)
+                },
                 border = BorderStroke(
                     1.dp,
-                    if (plan.isAutoSlEnabled) EmeraldNeon.copy(alpha = 0.35f) else CardBorderDark
+                    when {
+                        isExcluded -> AmberGold.copy(alpha = 0.5f)
+                        plan.isAutoSlEnabled -> EmeraldNeon.copy(alpha = 0.35f)
+                        else -> CardBorderDark
+                    }
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -1120,34 +1391,55 @@ fun PositionCard(
                             modifier = Modifier
                                 .size(28.dp)
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (plan.isAutoSlEnabled) EmeraldNeon.copy(alpha = 0.2f) else CardBorderDark),
+                                .background(
+                                    when {
+                                        isExcluded -> AmberGold.copy(alpha = 0.2f)
+                                        plan.isAutoSlEnabled -> EmeraldNeon.copy(alpha = 0.2f)
+                                        else -> CardBorderDark
+                                    }
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Bolt,
-                                contentDescription = "Auto SL",
-                                tint = if (plan.isAutoSlEnabled) EmeraldNeon else TextTertiaryDark,
+                                imageVector = if (isExcluded) Icons.Default.Block else Icons.Default.Bolt,
+                                contentDescription = if (isExcluded) "Excluded from trailing SL" else "Auto SL",
+                                tint = when {
+                                    isExcluded -> AmberGold
+                                    plan.isAutoSlEnabled -> EmeraldNeon
+                                    else -> TextTertiaryDark
+                                },
                                 modifier = Modifier.size(16.dp)
                             )
                         }
                         Column {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = "Auto-Update SL: ",
+                                    text = if (isExcluded) "Trailing SL: " else "Auto-Update SL: ",
                                     color = TextPrimaryDark,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = if (plan.isAutoSlEnabled) "ON" else "OFF",
-                                    color = if (plan.isAutoSlEnabled) EmeraldNeon else AmberGold,
+                                    text = when {
+                                        isExcluded -> "EXCLUDED"
+                                        plan.isAutoSlEnabled -> "ON"
+                                        else -> "OFF"
+                                    },
+                                    color = when {
+                                        isExcluded -> AmberGold
+                                        plan.isAutoSlEnabled -> EmeraldNeon
+                                        else -> AmberGold
+                                    },
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Black
                                 )
                             }
                             Text(
-                                text = if (plan.isAutoSlEnabled) "Auto-updates SL on CoinDCX as profit grows"
-                                       else "Manual mode: Tap 'Update SL' to apply",
+                                text = when {
+                                    isExcluded -> "Skipped by Settings exclusion list"
+                                    plan.isAutoSlEnabled -> "Auto-updates SL on CoinDCX as profit grows"
+                                    else -> "Manual mode: Tap 'Update SL' to apply"
+                                },
                                 color = TextSecondaryDark,
                                 fontSize = 10.sp
                             )
@@ -1155,7 +1447,8 @@ fun PositionCard(
                     }
 
                     Switch(
-                        checked = plan.isAutoSlEnabled,
+                        checked = if (isExcluded) false else plan.isAutoSlEnabled,
+                        enabled = !isExcluded,
                         onCheckedChange = onToggleAutoSl,
                         modifier = Modifier.testTag("auto_sl_switch_${pos.safeId}"),
                         colors = SwitchDefaults.colors(
@@ -1199,6 +1492,7 @@ fun PositionCard(
 
                         // Strategy Status Tag
                         val tagColor = when (plan.status) {
+                            TrailingStatus.EXCLUDED -> AmberGold
                             TrailingStatus.TIERED_LOCKED -> AmberGold
                             TrailingStatus.ATR_VOLATILITY -> CyanAccent
                             TrailingStatus.ROI_ACTIVATED -> EmeraldNeon
@@ -1227,8 +1521,8 @@ fun PositionCard(
                                 fontSize = 12.sp
                             )
                             Text(
-                                text = "$${plan.proposedSl}",
-                                color = EmeraldNeon,
+                                text = if (isExcluded) "Skipped" else "$${plan.proposedSl}",
+                                color = if (isExcluded) AmberGold else EmeraldNeon,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace
@@ -1238,7 +1532,7 @@ fun PositionCard(
                         // Apply Button
                         Button(
                             onClick = onApplySl,
-                            enabled = !isLoading && plan.isSlChangeRecommended,
+                            enabled = !isLoading && !isExcluded && plan.isSlChangeRecommended,
                             modifier = Modifier
                                 .height(36.dp)
                                 .testTag("apply_sl_button_${pos.safeId}"),
@@ -1253,7 +1547,14 @@ fun PositionCard(
                             shape = RoundedCornerShape(8.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                         ) {
-                            if (plan.isSlChangeRecommended) {
+                            if (isExcluded) {
+                                Text(
+                                    text = "Excluded",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AmberGold
+                                )
+                            } else if (plan.isSlChangeRecommended) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (plan.isAutoSlEnabled) {
                                         Icon(
@@ -1436,13 +1737,15 @@ fun ActivityLogsSection(
 fun SettingsDialog(
     currentApiKey: String,
     currentApiSecret: String,
+    currentProxyUrl: String,
     currentConfig: TrailingConfig,
     onDismiss: () -> Unit,
-    onSaveCredentials: (String, String) -> Unit,
+    onSaveCredentials: (String, String, String) -> Unit,
     onSaveConfig: (TrailingConfig) -> Unit
 ) {
     var key by remember { mutableStateOf(currentApiKey) }
     var secret by remember { mutableStateOf(currentApiSecret) }
+    var proxyUrl by remember { mutableStateOf(currentProxyUrl) }
     var isSecretVisible by remember { mutableStateOf(false) }
 
     var baseSlRoi by remember { mutableStateOf(currentConfig.baseSlRoi.toString()) }
@@ -1452,6 +1755,7 @@ fun SettingsDialog(
     var autoExecuteSl by remember { mutableStateOf(currentConfig.autoExecuteSl) }
     var autoTrailingEnabled by remember { mutableStateOf(currentConfig.autoTrailingEnabled) }
     var useAtr by remember { mutableStateOf(currentConfig.useAtr) }
+    var excludedSymbolsText by remember { mutableStateOf(currentConfig.excludedSymbols.joinToString(", ")) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1467,6 +1771,37 @@ fun SettingsDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // Blocked Coins (visible right at the top of Settings so user never has to scroll)
+                item {
+                    Text(
+                        text = "Blocked Coins (Skip Trailing SL)",
+                        color = AmberGold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp
+                    )
+                }
+
+                item {
+                    OutlinedTextField(
+                        value = excludedSymbolsText,
+                        onValueChange = { excludedSymbolsText = it },
+                        label = { Text("Skip Trailing SL Symbols") },
+                        placeholder = { Text("BTC, ETHUSDT, B-SOL_USDT") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("excluded_sl_symbols_input"),
+                        singleLine = true,
+                        supportingText = {
+                            Text(
+                                "Comma-separated symbols. Trailing SL will never be placed or updated for these positions.",
+                                fontSize = 10.sp,
+                                color = TextTertiaryDark
+                            )
+                        }
+                    )
+                }
+
                 // Section 1: Auto Execution & Polling Interval
                 item {
                     Text(
@@ -1651,6 +1986,56 @@ fun SettingsDialog(
                     )
                 }
 
+                item {
+                    OutlinedTextField(
+                        value = proxyUrl,
+                        onValueChange = { proxyUrl = it },
+                        label = { Text("Proxy Server URL") },
+                        placeholder = { Text("http://35.208.231.235:8000") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("proxy_url_input"),
+                        singleLine = true,
+                        supportingText = {
+                            Text(
+                                "Routes CoinDCX positions & SL orders via proxy. Leave blank for direct api.coindcx.com.",
+                                fontSize = 10.sp,
+                                color = TextTertiaryDark
+                            )
+                        }
+                    )
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = proxyUrl.trim().trimEnd('/') == "http://35.208.231.235:8000",
+                            onClick = { proxyUrl = "http://35.208.231.235:8000" },
+                            label = { Text("Default Proxy", fontSize = 11.sp) },
+                            modifier = Modifier.testTag("proxy_default_chip"),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = EmeraldDark,
+                                selectedLabelColor = EmeraldNeon,
+                                labelColor = TextSecondaryDark
+                            )
+                        )
+                        FilterChip(
+                            selected = proxyUrl.isBlank(),
+                            onClick = { proxyUrl = "" },
+                            label = { Text("Direct API", fontSize = 11.sp) },
+                            modifier = Modifier.testTag("proxy_direct_chip"),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = EmeraldDark,
+                                selectedLabelColor = EmeraldNeon,
+                                labelColor = TextSecondaryDark
+                            )
+                        )
+                    }
+                }
+
                 // Section 3: Trailing Strategy Logic
                 item {
                     Spacer(modifier = Modifier.height(4.dp))
@@ -1719,7 +2104,7 @@ fun SettingsDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onSaveCredentials(key, secret)
+                    onSaveCredentials(key, secret, proxyUrl)
                     val newConfig = currentConfig.copy(
                         baseSlRoi = baseSlRoi.toDoubleOrNull() ?: -5.0,
                         activationRoi = activationRoi.toDoubleOrNull() ?: 1.0,
@@ -1727,7 +2112,8 @@ fun SettingsDialog(
                         pollIntervalSeconds = (pollInterval.toIntOrNull() ?: 10).coerceIn(3, 3600),
                         autoTrailingEnabled = autoTrailingEnabled,
                         autoExecuteSl = autoExecuteSl,
-                        useAtr = useAtr
+                        useAtr = useAtr,
+                        excludedSymbols = TrailingSlEngine.parseExcludedSymbols(excludedSymbolsText)
                     )
                     onSaveConfig(newConfig)
                     onDismiss()

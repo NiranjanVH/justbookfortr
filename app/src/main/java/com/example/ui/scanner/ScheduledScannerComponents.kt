@@ -149,6 +149,12 @@ fun TelegramScheduleSettingsDialog(
     var delta2Str by remember { mutableStateOf(scannerConfig.extraAdxDelta2.toString()) }
     var requireBothCandles by remember { mutableStateOf(scannerConfig.extraAdxRequireBothCandles) }
     var extraAdxStrictFilter by remember { mutableStateOf(scannerConfig.extraAdxAsStrictFilter) }
+    var blockedSymbolsStr by remember { mutableStateOf(scannerConfig.blockedSymbols.joinToString(", ")) }
+    var v2AdxCrossMinStr by remember { mutableStateOf(scannerConfig.v2AdxCrossMin.toString()) }
+    var v2CrossDiDiffMinStr by remember { mutableStateOf(scannerConfig.v2CrossDiDiffMin.toString()) }
+    var v2CrossDiMinC0Str by remember { mutableStateOf(scannerConfig.v2CrossDiMinC0.toString()) }
+    var v2KissAdxMinStr by remember { mutableStateOf(scannerConfig.v2KissAdxMin.toString()) }
+    var v2KissDiMinC0Str by remember { mutableStateOf(scannerConfig.v2KissDiMinC0.toString()) }
 
     LaunchedEffect(scannerConfig) {
         selectedTargetModes = scannerConfig.effectiveTargetModes
@@ -163,6 +169,12 @@ fun TelegramScheduleSettingsDialog(
         delta2Str = scannerConfig.extraAdxDelta2.toString()
         requireBothCandles = scannerConfig.extraAdxRequireBothCandles
         extraAdxStrictFilter = scannerConfig.extraAdxAsStrictFilter
+        blockedSymbolsStr = scannerConfig.blockedSymbols.joinToString(", ")
+        v2AdxCrossMinStr = scannerConfig.v2AdxCrossMin.toString()
+        v2CrossDiDiffMinStr = scannerConfig.v2CrossDiDiffMin.toString()
+        v2CrossDiMinC0Str = scannerConfig.v2CrossDiMinC0.toString()
+        v2KissAdxMinStr = scannerConfig.v2KissAdxMin.toString()
+        v2KissDiMinC0Str = scannerConfig.v2KissDiMinC0.toString()
     }
 
     // Tab 2: Telegram state
@@ -252,7 +264,13 @@ fun TelegramScheduleSettingsDialog(
             extraAdxDelta1 = (delta1Str.toDoubleOrNull() ?: 1.5).coerceIn(0.0, 20.0),
             extraAdxDelta2 = (delta2Str.toDoubleOrNull() ?: 1.5).coerceIn(0.0, 20.0),
             extraAdxRequireBothCandles = requireBothCandles,
-            extraAdxAsStrictFilter = extraAdxStrictFilter
+            extraAdxAsStrictFilter = extraAdxStrictFilter,
+            blockedSymbols = com.example.data.engine.TrailingSlEngine.parseExcludedSymbols(blockedSymbolsStr),
+            v2AdxCrossMin = (v2AdxCrossMinStr.toDoubleOrNull() ?: com.example.data.scanner.DmiScannerEngine.V2_ADX_CROSS_OR_MIN).coerceIn(0.0, 100.0),
+            v2CrossDiDiffMin = (v2CrossDiDiffMinStr.toDoubleOrNull() ?: com.example.data.scanner.DmiScannerEngine.V2_CROSS_DI_OR_DIFF).coerceIn(0.0, 100.0),
+            v2CrossDiMinC0 = (v2CrossDiMinC0Str.toDoubleOrNull() ?: com.example.data.scanner.DmiScannerEngine.V2_CROSS_DI_MIN_C0).coerceIn(0.0, 100.0),
+            v2KissAdxMin = (v2KissAdxMinStr.toDoubleOrNull() ?: com.example.data.scanner.DmiScannerEngine.V2_ADX_MIN).coerceIn(0.0, 100.0),
+            v2KissDiMinC0 = (v2KissDiMinC0Str.toDoubleOrNull() ?: com.example.data.scanner.DmiScannerEngine.V2_KISS_DI_MIN_C0).coerceIn(0.0, 100.0)
         )
     }
 
@@ -275,7 +293,7 @@ fun TelegramScheduleSettingsDialog(
                     containerColor = SurfaceVariantDark,
                     contentColor = CyanAccent
                 ) {
-                    listOf("Schedules", "Filters", "Telegram").forEachIndexed { idx, label ->
+                    listOf("Filters", "Telegram").forEachIndexed { idx, label ->
                         Tab(
                             selected = selectedTab == idx,
                             onClick = { selectedTab = idx },
@@ -302,94 +320,6 @@ fun TelegramScheduleSettingsDialog(
                 ) {
                     when (selectedTab) {
                         0 -> {
-                            item {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Enable Auto Schedules",
-                                            color = TextPrimaryDark,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp
-                                        )
-                                        Text(
-                                            text = "Run scanner automatically at configured IST times",
-                                            color = TextTertiaryDark,
-                                            fontSize = 10.sp
-                                        )
-                                    }
-                                    Switch(
-                                        checked = masterEnabled,
-                                        onCheckedChange = { masterEnabled = it },
-                                        colors = calmSwitchColors()
-                                    )
-                                }
-                            }
-
-                            itemsIndexed(rules, key = { _, r -> r.id }) { index, rule ->
-                                ScheduleRuleEditorCard(
-                                    index = index,
-                                    rule = rule,
-                                    isExpanded = expandedRuleId == rule.id,
-                                    canDelete = rules.size > 1,
-                                    onToggleExpand = {
-                                        expandedRuleId = if (expandedRuleId == rule.id) null else rule.id
-                                    },
-                                    onUpdate = { updated ->
-                                        rules = rules.map { if (it.id == rule.id) updated else it }
-                                    },
-                                    onDelete = {
-                                        rules = rules.filterNot { it.id == rule.id }
-                                        if (expandedRuleId == rule.id) {
-                                            expandedRuleId = rules.firstOrNull()?.id
-                                        }
-                                    }
-                                )
-                            }
-
-                            item {
-                                OutlinedButton(
-                                    onClick = {
-                                        val newRule = ScheduleRule(
-                                            id = UUID.randomUUID().toString(),
-                                            label = "Slot ${rules.size + 1}",
-                                            isEnabled = true,
-                                            hourIst = 9,
-                                            minuteIst = 30,
-                                            repeatIntervalMinutes = 0,
-                                            timeframe = "4h",
-                                            requireConfluence = false,
-                                            timeframes = listOf("4h"),
-                                            emaPeriod = 25,
-                                            targetMode = ScanTargetMode.GAINERS_AND_LOSERS,
-                                            targetModes = listOf(ScanTargetMode.TOP_GAINERS, ScanTargetMode.TOP_LOSERS),
-                                            topGainersCount = 10,
-                                            topLosersCount = 10,
-                                            topVolumeCount = 20,
-                                            tpPercent = 0.5,
-                                            slPercent = 0.5
-                                        )
-                                        rules = rules + newRule
-                                        expandedRuleId = newRule.id
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .testTag("add_schedule_rule_button"),
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.55f))
-                                ) {
-                                    Icon(Icons.Default.Add, contentDescription = "Add Schedule Slot", tint = CyanAccent, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Add Time Slot", color = CyanAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                }
-                            }
-                        }
-
-                        1 -> {
                             item {
                                 Text(
                                     text = "CoinDCX Futures 24h List Selection (Multi-Select):",
@@ -454,6 +384,26 @@ fun TelegramScheduleSettingsDialog(
                                 }
                             }
 
+                            item {
+                                OutlinedTextField(
+                                    value = blockedSymbolsStr,
+                                    onValueChange = { blockedSymbolsStr = it },
+                                    label = { Text("Blocked Symbols") },
+                                    placeholder = { Text("BTC, ETHUSDT, B-SOL_USDT") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("dmi_blocked_symbols_input"),
+                                    supportingText = {
+                                        Text(
+                                            text = "Comma-separated symbols to skip in DMI signals & auto-scans.",
+                                            fontSize = 10.sp,
+                                            color = TextTertiaryDark
+                                        )
+                                    }
+                                )
+                            }
+
                             item { HorizontalDivider(color = CardBorderDark) }
 
                             item {
@@ -493,6 +443,71 @@ fun TelegramScheduleSettingsDialog(
                                         label = { Text("Loop (sec)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                }
+                            }
+
+                            item {
+                                Text(
+                                    text = "DMI Crossover & Kiss Rules (15m c0):",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimaryDark
+                                )
+                            }
+
+                            item {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = v2AdxCrossMinStr,
+                                        onValueChange = { v2AdxCrossMinStr = it },
+                                        label = { Text("Cross ADX") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f).testTag("dmi_cross_adx_input"),
+                                        singleLine = true
+                                    )
+                                    OutlinedTextField(
+                                        value = v2CrossDiDiffMinStr,
+                                        onValueChange = { v2CrossDiDiffMinStr = it },
+                                        label = { Text("DI Diff") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f).testTag("dmi_cross_diff_input"),
+                                        singleLine = true
+                                    )
+                                    OutlinedTextField(
+                                        value = v2CrossDiMinC0Str,
+                                        onValueChange = { v2CrossDiMinC0Str = it },
+                                        label = { Text("Cross DI0") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f).testTag("dmi_cross_di0_input"),
+                                        singleLine = true
+                                    )
+                                }
+                            }
+
+                            item {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = v2KissAdxMinStr,
+                                        onValueChange = { v2KissAdxMinStr = it },
+                                        label = { Text("Kiss ADX") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f).testTag("dmi_kiss_adx_input"),
+                                        singleLine = true
+                                    )
+                                    OutlinedTextField(
+                                        value = v2KissDiMinC0Str,
+                                        onValueChange = { v2KissDiMinC0Str = it },
+                                        label = { Text("Kiss DI0") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.weight(1f).testTag("dmi_kiss_di0_input"),
                                         singleLine = true
                                     )
                                 }
@@ -573,7 +588,7 @@ fun TelegramScheduleSettingsDialog(
                             }
                         }
 
-                        2 -> {
+                        1 -> {
                             item {
                                 OutlinedTextField(
                                     value = botToken,

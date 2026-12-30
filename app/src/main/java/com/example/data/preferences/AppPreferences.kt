@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import com.example.data.model.TrailingConfig
+import com.example.data.scanner.BlackoutWindow
+import com.example.data.scanner.DmiScannerEngine
 import com.example.data.scanner.DmiSignalSetup
 import com.example.data.scanner.QueuedTelegramSignal
 import com.example.data.scanner.ScanTargetMode
@@ -22,6 +24,7 @@ class AppPreferences(context: Context) {
     companion object {
         private const val KEY_API_KEY = "coindcx_api_key"
         private const val KEY_API_SECRET = "coindcx_api_secret"
+        private const val KEY_PROXY_URL = "coindcx_proxy_url"
         private const val KEY_BASE_SL_ROI = "base_sl_roi"
         private const val KEY_ACTIVATION_ROI = "activation_roi"
         private const val KEY_FEE_PROTECT_ROI = "fee_protect_roi"
@@ -58,10 +61,34 @@ class AppPreferences(context: Context) {
         private const val KEY_LAST_SCHED_RUN_TIME_IST = "last_sched_run_time_ist"
         private const val KEY_LAST_TELEGRAM_SENT_TIME_IST = "last_telegram_sent_time_ist"
         private const val KEY_LAST_SCHED_STATUS = "last_sched_status"
+        private const val KEY_AUTO_SCAN_15M_ENABLED = "auto_scan_15m_enabled"
+        private const val KEY_BLACKOUT_WINDOWS_JSON = "blackout_windows_json"
+        private const val KEY_LAST_15M_SLOT_EPOCH = "last_15m_slot_epoch_ms"
+        private const val KEY_EXCLUDED_SL_SYMBOLS = "excluded_sl_symbols"
+
+        // Dedicated BTC 15m, 4H & 1D Scanner keys
+        private const val KEY_BTC_CONFIG_JSON = "btc_scanner_config_json"
+        private const val KEY_BTC_LATEST_15M_JSON = "btc_latest_15m_json"
+        private const val KEY_BTC_LATEST_1D_JSON = "btc_latest_1d_json"
+        private const val KEY_BTC_LATEST_4H_JSON = "btc_latest_4h_json"
+        private const val KEY_BTC_HISTORY_JSON = "btc_history_json"
+        private const val KEY_BTC_LAST_15M_SLOT_MS = "btc_last_15m_slot_ms"
+        private const val KEY_BTC_LAST_1D_SLOT_MS = "btc_last_1d_slot_ms"
+        private const val KEY_BTC_LAST_4H_SLOT_MS = "btc_last_4h_slot_ms"
+        private const val KEY_BTC_LAST_STATUS = "btc_last_status"
+        private const val KEY_BTC_LAST_AUTO_ORDER_KEY = "btc_last_auto_order_key"
+
+        // Dedicated ZEC 1m EMA100 Auto-Strategy keys
+        private const val KEY_ZEC_CONFIG_JSON = "zec_strategy_config_json"
+        private const val KEY_ZEC_LATEST_EVAL_JSON = "zec_latest_eval_json"
+        private const val KEY_ZEC_LOGS_JSON = "zec_logs_json"
+        private const val KEY_ZEC_LAST_CANDLE_OPEN_MS = "zec_last_candle_open_ms"
+        private const val KEY_ZEC_LAST_STATUS = "zec_last_status"
 
         // Credentials are configured by the user in Settings
         const val DEFAULT_API_KEY = ""
         const val DEFAULT_API_SECRET = ""
+        const val DEFAULT_PROXY_URL = "http://35.208.231.235:8000"
     }
 
     var apiKey: String
@@ -71,6 +98,10 @@ class AppPreferences(context: Context) {
     var apiSecret: String
         get() = prefs.getString(KEY_API_SECRET, DEFAULT_API_SECRET) ?: DEFAULT_API_SECRET
         set(value) = prefs.edit(commit = true) { putString(KEY_API_SECRET, value.trim()) }
+
+    var proxyUrl: String
+        get() = prefs.getString(KEY_PROXY_URL, DEFAULT_PROXY_URL) ?: DEFAULT_PROXY_URL
+        set(value) = prefs.edit(commit = true) { putString(KEY_PROXY_URL, value.trim().trimEnd('/')) }
 
     var baseSlRoi: Float
         get() = prefs.getFloat(KEY_BASE_SL_ROI, -5.0f)
@@ -125,6 +156,71 @@ class AppPreferences(context: Context) {
         }
     }
 
+    var excludedSlSymbolsCsv: String
+        get() = prefs.getString(KEY_EXCLUDED_SL_SYMBOLS, "") ?: ""
+        set(value) = prefs.edit(commit = true) { putString(KEY_EXCLUDED_SL_SYMBOLS, value.trim()) }
+
+    var btcLast15mSlotEpochMs: Long
+        get() = prefs.getLong(KEY_BTC_LAST_15M_SLOT_MS, 0L)
+        set(value) = prefs.edit(commit = true) { putLong(KEY_BTC_LAST_15M_SLOT_MS, value) }
+
+    var btcLast1dSlotEpochMs: Long
+        get() = prefs.getLong(KEY_BTC_LAST_1D_SLOT_MS, 0L)
+        set(value) = prefs.edit(commit = true) { putLong(KEY_BTC_LAST_1D_SLOT_MS, value) }
+
+    var btcLast4hSlotEpochMs: Long
+        get() = prefs.getLong(KEY_BTC_LAST_4H_SLOT_MS, 0L)
+        set(value) = prefs.edit(commit = true) { putLong(KEY_BTC_LAST_4H_SLOT_MS, value) }
+
+    var btcLastStatusMessage: String
+        get() = prefs.getString(KEY_BTC_LAST_STATUS, "Ready") ?: "Ready"
+        set(value) = prefs.edit { putString(KEY_BTC_LAST_STATUS, value) }
+
+    var btcConfigJson: String
+        get() = prefs.getString(KEY_BTC_CONFIG_JSON, "") ?: ""
+        set(value) = prefs.edit(commit = true) { putString(KEY_BTC_CONFIG_JSON, value) }
+
+    var btcLatest15mJson: String
+        get() = prefs.getString(KEY_BTC_LATEST_15M_JSON, "") ?: ""
+        set(value) = prefs.edit { putString(KEY_BTC_LATEST_15M_JSON, value) }
+
+    var btcLatest1dJson: String
+        get() = prefs.getString(KEY_BTC_LATEST_1D_JSON, "") ?: ""
+        set(value) = prefs.edit { putString(KEY_BTC_LATEST_1D_JSON, value) }
+
+    var btcLatest4hJson: String
+        get() = prefs.getString(KEY_BTC_LATEST_4H_JSON, "") ?: ""
+        set(value) = prefs.edit { putString(KEY_BTC_LATEST_4H_JSON, value) }
+
+    var btcHistoryJson: String
+        get() = prefs.getString(KEY_BTC_HISTORY_JSON, "[]") ?: "[]"
+        set(value) = prefs.edit { putString(KEY_BTC_HISTORY_JSON, value) }
+
+    var btcLastAutoOrderKey: String
+        get() = prefs.getString(KEY_BTC_LAST_AUTO_ORDER_KEY, "") ?: ""
+        set(value) = prefs.edit(commit = true) { putString(KEY_BTC_LAST_AUTO_ORDER_KEY, value) }
+
+    var zecConfigJson: String
+        get() = prefs.getString(KEY_ZEC_CONFIG_JSON, "") ?: ""
+        set(value) = prefs.edit(commit = true) { putString(KEY_ZEC_CONFIG_JSON, value) }
+
+    var zecLatestEvalJson: String
+        get() = prefs.getString(KEY_ZEC_LATEST_EVAL_JSON, "") ?: ""
+        set(value) = prefs.edit { putString(KEY_ZEC_LATEST_EVAL_JSON, value) }
+
+    var zecLogsJson: String
+        get() = prefs.getString(KEY_ZEC_LOGS_JSON, "[]") ?: "[]"
+        set(value) = prefs.edit { putString(KEY_ZEC_LOGS_JSON, value) }
+
+    var zecLastCandleOpenTimeMs: Long
+        get() = prefs.getLong(KEY_ZEC_LAST_CANDLE_OPEN_MS, 0L)
+        set(value) = prefs.edit(commit = true) { putLong(KEY_ZEC_LAST_CANDLE_OPEN_MS, value) }
+
+    var zecLastStatusMessage: String
+        get() = prefs.getString(KEY_ZEC_LAST_STATUS, "Ready • Tap Check Now or enable 1m Monitor")
+            ?: "Ready • Tap Check Now or enable 1m Monitor"
+        set(value) = prefs.edit { putString(KEY_ZEC_LAST_STATUS, value) }
+
     fun saveTrailingConfig(config: TrailingConfig) {
         baseSlRoi = config.baseSlRoi.toFloat()
         activationRoi = config.activationRoi.toFloat()
@@ -133,9 +229,11 @@ class AppPreferences(context: Context) {
         isAutoExecuteSlEnabled = config.autoExecuteSl
         pollIntervalSeconds = config.pollIntervalSeconds
         useAtr = config.useAtr
+        excludedSlSymbolsCsv = config.excludedSymbols.joinToString(", ")
     }
 
     fun getTrailingConfig(): TrailingConfig {
+        val excludedList = com.example.data.engine.TrailingSlEngine.parseExcludedSymbols(excludedSlSymbolsCsv)
         return TrailingConfig(
             baseSlRoi = baseSlRoi.toDouble(),
             activationRoi = activationRoi.toDouble(),
@@ -143,7 +241,8 @@ class AppPreferences(context: Context) {
             autoTrailingEnabled = isAutoTrailingEnabled,
             autoExecuteSl = isAutoExecuteSlEnabled,
             pollIntervalSeconds = pollIntervalSeconds,
-            useAtr = useAtr
+            useAtr = useAtr,
+            excludedSymbols = excludedList
         )
     }
 
@@ -167,6 +266,8 @@ class AppPreferences(context: Context) {
             putString(KEY_TELEGRAM_BOT_TOKEN, config.telegramBotToken.trim())
             putString(KEY_TELEGRAM_CHAT_ID, config.telegramChatId.trim())
             putBoolean(KEY_AUTO_SEND_LIVE_TELEGRAM, config.autoSendLiveScanToTelegram)
+            putBoolean(KEY_AUTO_SCAN_15M_ENABLED, config.autoScan15mEnabled)
+            putString(KEY_BLACKOUT_WINDOWS_JSON, serializeBlackoutWindows(config.blackoutWindows))
         }
     }
 
@@ -231,8 +332,55 @@ class AppPreferences(context: Context) {
             telegramBotToken = prefs.getString(KEY_TELEGRAM_BOT_TOKEN, "") ?: "",
             telegramChatId = prefs.getString(KEY_TELEGRAM_CHAT_ID, "") ?: "",
             autoSendLiveScanToTelegram = prefs.getBoolean(KEY_AUTO_SEND_LIVE_TELEGRAM, true),
-            rules = finalRules
+            rules = finalRules,
+            autoScan15mEnabled = prefs.getBoolean(KEY_AUTO_SCAN_15M_ENABLED, true),
+            blackoutWindows = parseBlackoutWindows(prefs.getString(KEY_BLACKOUT_WINDOWS_JSON, null))
         )
+    }
+
+    var last15mSlotEpochMs: Long
+        get() = prefs.getLong(KEY_LAST_15M_SLOT_EPOCH, 0L)
+        set(value) = prefs.edit(commit = true) { putLong(KEY_LAST_15M_SLOT_EPOCH, value) }
+
+    private fun serializeBlackoutWindows(windows: List<BlackoutWindow>): String {
+        val arr = JSONArray()
+        for (w in windows) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", w.id)
+                    put("fromHourIst", w.fromHourIst.coerceIn(0, 23))
+                    put("fromMinuteIst", w.fromMinuteIst.coerceIn(0, 59))
+                    put("toHourIst", w.toHourIst.coerceIn(0, 23))
+                    put("toMinuteIst", w.toMinuteIst.coerceIn(0, 59))
+                    put("isEnabled", w.isEnabled)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun parseBlackoutWindows(raw: String?): List<BlackoutWindow> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<BlackoutWindow>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                list.add(
+                    BlackoutWindow(
+                        id = obj.optString("id").ifBlank { "bw_$i" },
+                        fromHourIst = obj.optInt("fromHourIst", 23).coerceIn(0, 23),
+                        fromMinuteIst = obj.optInt("fromMinuteIst", 0).coerceIn(0, 59),
+                        toHourIst = obj.optInt("toHourIst", 6).coerceIn(0, 23),
+                        toMinuteIst = obj.optInt("toMinuteIst", 0).coerceIn(0, 59),
+                        isEnabled = obj.optBoolean("isEnabled", true)
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun serializeScheduleRules(rules: List<ScheduleRule>): String {
@@ -432,7 +580,14 @@ class AppPreferences(context: Context) {
                         ruleId = obj.optString("ruleId", ""),
                         ruleSlotNumber = obj.optInt("ruleSlotNumber", 0),
                         ruleFrequency = obj.optString("ruleFrequency", ""),
-                        ruleTargetSummary = obj.optString("ruleTargetSummary", "")
+                        ruleTargetSummary = obj.optString("ruleTargetSummary", ""),
+                        signalCode = obj.optString("signalCode", ""),
+                        anchorLabel = obj.optString("anchorLabel", ""),
+                        anchorDiffPct = obj.optDouble("anchorDiffPct", 0.0),
+                        plusDi = obj.optDouble("plusDi", 0.0),
+                        minusDi = obj.optDouble("minusDi", 0.0),
+                        atrPct = obj.optDouble("atrPct", 0.0),
+                        candleTimeIst = obj.optString("candleTimeIst", "")
                     )
                 )
             }
@@ -470,6 +625,13 @@ class AppPreferences(context: Context) {
                     put("ruleSlotNumber", sig.ruleSlotNumber)
                     put("ruleFrequency", sig.ruleFrequency)
                     put("ruleTargetSummary", sig.ruleTargetSummary)
+                    put("signalCode", sig.signalCode)
+                    put("anchorLabel", sig.anchorLabel)
+                    put("anchorDiffPct", sig.anchorDiffPct)
+                    put("plusDi", sig.plusDi)
+                    put("minusDi", sig.minusDi)
+                    put("atrPct", sig.atrPct)
+                    put("candleTimeIst", sig.candleTimeIst)
                 }
             )
         }
@@ -549,6 +711,18 @@ class AppPreferences(context: Context) {
             put("scanIntervalSeconds", config.scanIntervalSeconds)
             put("isAutoScanEnabled", config.isAutoScanEnabled)
             put("isSoundAlertEnabled", config.isSoundAlertEnabled)
+            put("v2UsePercentAtr", config.v2UsePercentAtr)
+            put("v2AtrPctMin", config.v2AtrPctMin)
+            put("v2AtrDiffPctMin", config.v2AtrDiffPctMin)
+            put("v2TpPercent", config.v2TpPercent)
+            put("v2AdxCrossMin", config.v2AdxCrossMin)
+            put("v2CrossDiDiffMin", config.v2CrossDiDiffMin)
+            put("v2CrossDiMinC0", config.v2CrossDiMinC0)
+            put("v2KissAdxMin", config.v2KissAdxMin)
+            put("v2KissDiMinC0", config.v2KissDiMinC0)
+            put("defaultOrderLeverage", config.defaultOrderLeverage)
+            put("defaultOrderQty", config.defaultOrderQty)
+            put("blockedSymbols", JSONArray(config.blockedSymbols))
         }
     }
 
@@ -572,9 +746,9 @@ class AppPreferences(context: Context) {
             val parsedTfs = if (tfArr != null && tfArr.length() > 0) {
                 (0 until tfArr.length()).mapNotNull { idx ->
                     tfArr.optString(idx)?.takeIf { it.isNotBlank() }
-                }.ifEmpty { listOf("4h", "1d") }
+                }.ifEmpty { listOf("15m") }
             } else {
-                listOf("4h", "1d")
+                listOf("15m")
             }
             ScannerConfig(
                 scanTargetMode = mode,
@@ -583,19 +757,41 @@ class AppPreferences(context: Context) {
                 topGainersCount = obj.optInt("topGainersCount", 10).coerceIn(1, 100),
                 topLosersCount = obj.optInt("topLosersCount", 10).coerceIn(1, 100),
                 timeframes = parsedTfs,
-                requireMultiTimeframeConfluence = obj.optBoolean("requireMultiTimeframeConfluence", true),
-                dmiPeriod = obj.optInt("dmiPeriod", 14).coerceIn(5, 50),
-                adxPeriod = obj.optInt("adxPeriod", 14).coerceIn(5, 50),
-                adxMin = obj.optDouble("adxMin", 20.0).coerceIn(5.0, 50.0),
-                extraAdxEnabled = obj.optBoolean("extraAdxEnabled", true),
+                requireMultiTimeframeConfluence = obj.optBoolean("requireMultiTimeframeConfluence", false),
+                dmiPeriod = obj.optInt("dmiPeriod", DmiScannerEngine.V2_DI_LEN).coerceIn(5, 50),
+                adxPeriod = obj.optInt("adxPeriod", DmiScannerEngine.V2_ADX_LEN).coerceIn(5, 50),
+                adxMin = obj.optDouble("adxMin", DmiScannerEngine.V2_ADX_MIN).coerceIn(5.0, 50.0),
+                extraAdxEnabled = obj.optBoolean("extraAdxEnabled", false),
                 extraAdxDelta1 = obj.optDouble("extraAdxDelta1", 1.5).coerceIn(0.0, 20.0),
                 extraAdxDelta2 = obj.optDouble("extraAdxDelta2", 1.5).coerceIn(0.0, 20.0),
                 extraAdxRequireBothCandles = obj.optBoolean("extraAdxRequireBothCandles", true),
                 extraAdxAsStrictFilter = obj.optBoolean("extraAdxAsStrictFilter", false),
-                klineLimit = obj.optInt("klineLimit", 200).coerceIn(60, 500),
+                klineLimit = obj.optInt("klineLimit", 1000).coerceIn(100, 1500),
                 scanIntervalSeconds = obj.optInt("scanIntervalSeconds", 15).coerceIn(5, 300),
                 isAutoScanEnabled = obj.optBoolean("isAutoScanEnabled", false),
-                isSoundAlertEnabled = obj.optBoolean("isSoundAlertEnabled", true)
+                isSoundAlertEnabled = obj.optBoolean("isSoundAlertEnabled", true),
+                v2UsePercentAtr = obj.optBoolean("v2UsePercentAtr", DmiScannerEngine.V2_USE_PERCENT_ATR),
+                v2AtrPctMin = obj.optDouble("v2AtrPctMin", DmiScannerEngine.V2_ATR_PCT_MIN).coerceIn(0.01, 20.0),
+                v2AtrDiffPctMin = obj.optDouble("v2AtrDiffPctMin", DmiScannerEngine.V2_ATR_DIFF_PCT_MIN).coerceIn(0.005, 10.0),
+                v2TpPercent = obj.optDouble("v2TpPercent", 1.0).coerceIn(0.05, 100.0),
+                v2AdxCrossMin = obj.optDouble("v2AdxCrossMin", DmiScannerEngine.V2_ADX_CROSS_OR_MIN).coerceIn(0.0, 100.0),
+                v2CrossDiDiffMin = obj.optDouble("v2CrossDiDiffMin", DmiScannerEngine.V2_CROSS_DI_OR_DIFF).coerceIn(0.0, 100.0),
+                v2CrossDiMinC0 = obj.optDouble("v2CrossDiMinC0", DmiScannerEngine.V2_CROSS_DI_MIN_C0).coerceIn(0.0, 100.0),
+                v2KissAdxMin = obj.optDouble("v2KissAdxMin", DmiScannerEngine.V2_ADX_MIN).coerceIn(0.0, 100.0),
+                v2KissDiMinC0 = obj.optDouble("v2KissDiMinC0", DmiScannerEngine.V2_KISS_DI_MIN_C0).coerceIn(0.0, 100.0),
+                defaultOrderLeverage = obj.optInt("defaultOrderLeverage", 5).coerceIn(1, 100),
+                defaultOrderQty = obj.optDouble("defaultOrderQty", 0.001).coerceAtLeast(0.00001),
+                blockedSymbols = run {
+                    val arr = obj.optJSONArray("blockedSymbols")
+                    if (arr != null) {
+                        val rawItems = (0 until arr.length()).mapNotNull { idx ->
+                            arr.optString(idx)?.takeIf { it.isNotBlank() }
+                        }
+                        com.example.data.engine.TrailingSlEngine.parseExcludedSymbols(rawItems.joinToString(","))
+                    } else {
+                        com.example.data.engine.TrailingSlEngine.parseExcludedSymbols(obj.optString("blockedSymbols", ""))
+                    }
+                }
             )
         } catch (_: Exception) {
             ScannerConfig()
@@ -653,6 +849,19 @@ class AppPreferences(context: Context) {
                     put("timestampIst", s.timestampIst)
                     put("timestampEpoch", s.timestampEpoch)
                     put("sourceLabel", s.sourceLabel)
+                    put("signalCode", s.signalCode)
+                    put("anchorLabel", s.anchorLabel)
+                    put("anchorDiffPct", s.anchorDiffPct)
+                    put("atr", s.atr)
+                    put("atrDiff", s.atrDiff)
+                    put("atrPct", s.atrPct)
+                    put("swingSl", s.swingSl)
+                    put("ema20", s.ema20)
+                    put("ema50", s.ema50)
+                    put("ema100", s.ema100)
+                    put("vwap1w", s.vwap1w)
+                    put("candleTimeIst", s.candleTimeIst)
+                    put("isV2Signal", s.isV2Signal)
                 }
             )
         }
@@ -724,7 +933,20 @@ class AppPreferences(context: Context) {
                         isConfluence = obj.optBoolean("isConfluence", matched.size >= 2),
                         timestampIst = obj.optString("timestampIst"),
                         timestampEpoch = obj.optLong("timestampEpoch", 0L),
-                        sourceLabel = obj.optString("sourceLabel", "")
+                        sourceLabel = obj.optString("sourceLabel", ""),
+                        signalCode = obj.optString("signalCode", ""),
+                        anchorLabel = obj.optString("anchorLabel", ""),
+                        anchorDiffPct = obj.optDouble("anchorDiffPct", 0.0),
+                        atr = obj.optDouble("atr", 0.0),
+                        atrDiff = obj.optDouble("atrDiff", 0.0),
+                        atrPct = obj.optDouble("atrPct", 0.0),
+                        swingSl = obj.optDouble("swingSl", 0.0),
+                        ema20 = obj.optDouble("ema20", 0.0),
+                        ema50 = obj.optDouble("ema50", 0.0),
+                        ema100 = obj.optDouble("ema100", 0.0),
+                        vwap1w = obj.optDouble("vwap1w", 0.0),
+                        candleTimeIst = obj.optString("candleTimeIst", ""),
+                        isV2Signal = obj.optBoolean("isV2Signal", false)
                     )
                 )
             }
@@ -741,6 +963,7 @@ class AppPreferences(context: Context) {
             put("version", 2)
             put("apiKey", apiKey)
             put("apiSecret", apiSecret)
+            put("proxyUrl", proxyUrl)
             put("baseSlRoi", baseSlRoi.toDouble())
             put("activationRoi", activationRoi.toDouble())
             put("feeProtectionRoi", feeProtectionRoi.toDouble())
@@ -749,11 +972,15 @@ class AppPreferences(context: Context) {
             put("isAutoExecuteSlEnabled", isAutoExecuteSlEnabled)
             put("pollIntervalSeconds", pollIntervalSeconds)
             put("useAtr", useAtr)
+            put("excludedSlSymbols", excludedSlSymbolsCsv)
+            put("btcConfigJson", btcConfigJson)
             put("schedEnabled", sched.isEnabled)
             put("minSignalsToSend", sched.minSignalsToSend)
             put("telegramBotToken", sched.telegramBotToken)
             put("telegramChatId", sched.telegramChatId)
             put("autoSendLiveScanToTelegram", sched.autoSendLiveScanToTelegram)
+            put("autoScan15mEnabled", sched.autoScan15mEnabled)
+            put("blackoutWindows", JSONArray(serializeBlackoutWindows(sched.blackoutWindows)))
             put("rules", JSONArray(serializeScheduleRules(sched.rules)))
             put("scannerConfig", serializeScannerConfig(scanner))
         }.toString(2)
@@ -764,6 +991,7 @@ class AppPreferences(context: Context) {
             val obj = JSONObject(rawJson.trim())
             if (obj.has("apiKey")) apiKey = obj.optString("apiKey", "")
             if (obj.has("apiSecret")) apiSecret = obj.optString("apiSecret", "")
+            if (obj.has("proxyUrl")) proxyUrl = obj.optString("proxyUrl", DEFAULT_PROXY_URL)
             if (obj.has("baseSlRoi")) baseSlRoi = obj.optDouble("baseSlRoi", -5.0).toFloat()
             if (obj.has("activationRoi")) activationRoi = obj.optDouble("activationRoi", 1.0).toFloat()
             if (obj.has("feeProtectionRoi")) feeProtectionRoi = obj.optDouble("feeProtectionRoi", 2.0).toFloat()
@@ -772,12 +1000,16 @@ class AppPreferences(context: Context) {
             if (obj.has("isAutoExecuteSlEnabled")) isAutoExecuteSlEnabled = obj.optBoolean("isAutoExecuteSlEnabled", false)
             if (obj.has("pollIntervalSeconds")) pollIntervalSeconds = obj.optInt("pollIntervalSeconds", 10)
             if (obj.has("useAtr")) useAtr = obj.optBoolean("useAtr", true)
+            if (obj.has("excludedSlSymbols")) excludedSlSymbolsCsv = obj.optString("excludedSlSymbols", "")
+            if (obj.has("btcConfigJson")) btcConfigJson = obj.optString("btcConfigJson", "")
             obj.optJSONObject("scannerConfig")?.let { sc ->
                 saveScannerConfig(parseScannerConfig(sc.toString()))
             }
 
             val rulesArr = obj.optJSONArray("rules")
             val parsedRules = if (rulesArr != null) parseScheduleRules(rulesArr.toString()) else emptyList()
+            val blackoutArr = obj.optJSONArray("blackoutWindows")
+            val parsedBlackouts = if (blackoutArr != null) parseBlackoutWindows(blackoutArr.toString()) else null
             val current = getScheduledScanConfig()
             val restored = current.copy(
                 isEnabled = obj.optBoolean("schedEnabled", current.isEnabled),
@@ -785,6 +1017,8 @@ class AppPreferences(context: Context) {
                 telegramBotToken = obj.optString("telegramBotToken", current.telegramBotToken).trim(),
                 telegramChatId = obj.optString("telegramChatId", current.telegramChatId).trim(),
                 autoSendLiveScanToTelegram = obj.optBoolean("autoSendLiveScanToTelegram", current.autoSendLiveScanToTelegram),
+                autoScan15mEnabled = obj.optBoolean("autoScan15mEnabled", current.autoScan15mEnabled),
+                blackoutWindows = parsedBlackouts ?: current.blackoutWindows,
                 rules = parsedRules.ifEmpty { current.rules }
             )
             saveScheduledScanConfig(restored)

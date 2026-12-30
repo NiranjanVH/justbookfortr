@@ -157,13 +157,31 @@ object TelegramApiClient {
             val block = buildString {
                 val dirEmoji = if (sig.signalType == "LONG") "🟢" else "🔴"
                 val itemSource = formatSlotBadge(sig)
+                val badge = sig.signalCode.ifBlank { sig.dmiStatus }
+                val anchorText = if (sig.anchorLabel.isNotBlank()) {
+                    "${sig.anchorLabel} (${String.format(Locale.US, "%+.2f%%", sig.anchorDiffPct)})"
+                } else {
+                    "EMA ${sig.emaPeriod}"
+                }
                 appendLine("$dirEmoji <b>${index + 1}. ${escapeHtml(sig.symbol)}</b> (${escapeHtml(sig.coinDcxPair.ifBlank { sig.symbol })})")
-                appendLine("   • Signal: <b>${escapeHtml(sig.signalType)} (${escapeHtml(sig.dmiStatus)})</b> • TF: <b>${escapeHtml(sig.timeframe.uppercase(Locale.US))}</b>")
+                appendLine("   • Signal: <b>${escapeHtml(sig.signalType)} [$badge]</b> (${escapeHtml(sig.dmiStatus)}) • TF: <b>${escapeHtml(sig.timeframe.uppercase(Locale.US))}</b>")
                 appendLine("   • Source: <b>${escapeHtml(itemSource)}</b>")
-                appendLine("   • Limit Entry (EMA ${sig.emaPeriod}): <code>${formatPrice(sig.entryEma)}</code>")
-                appendLine("   • Take Profit (TP ${formatPct(sig.tpPercent)}%): <code>${formatPrice(sig.tpPrice)}</code>")
-                appendLine("   • Stop Loss (SL ${formatPct(sig.slPercent)}%): <code>${formatPrice(sig.slPrice)}</code>")
-                appendLine("   • Live: ${formatPrice(sig.currentPrice)} | 24h: ${String.format(Locale.US, "%+.1f%%", sig.dayChangePercent)} | ADX: ${String.format(Locale.US, "%.1f", sig.adx)} | RSI: ${String.format(Locale.US, "%.1f", sig.rsi)}")
+                if (sig.candleTimeIst.isNotBlank()) {
+                    appendLine("   • Candle: ${escapeHtml(sig.candleTimeIst)}")
+                }
+                appendLine("   • Limit Entry ($anchorText): <code>${formatPrice(sig.entryEma)}</code>")
+                if (sig.tpPrice > 0.0) {
+                    appendLine("   • Target (TP ${formatPct(sig.tpPercent)}%): <code>${formatPrice(sig.tpPrice)}</code>")
+                }
+                val slDisplay = if (sig.slPrice > 0.0) formatPrice(sig.slPrice) else "NA"
+                val slLabel = if (sig.signalCode.isNotBlank()) "Swing SL" else "Stop Loss (SL ${formatPct(sig.slPercent)}%)"
+                appendLine("   • $slLabel: <code>$slDisplay</code>")
+                val metricsLine = if (sig.signalCode.isNotBlank()) {
+                    "Live: ${formatPrice(sig.currentPrice)} | 24h: ${String.format(Locale.US, "%+.1f%%", sig.dayChangePercent)} | ADX: ${String.format(Locale.US, "%.1f", sig.adx)} | +DI: ${String.format(Locale.US, "%.1f", sig.plusDi)} -DI: ${String.format(Locale.US, "%.1f", sig.minusDi)} | ATR: ${String.format(Locale.US, "%.2f%%", sig.atrPct)}"
+                } else {
+                    "Live: ${formatPrice(sig.currentPrice)} | 24h: ${String.format(Locale.US, "%+.1f%%", sig.dayChangePercent)} | ADX: ${String.format(Locale.US, "%.1f", sig.adx)} | RSI: ${String.format(Locale.US, "%.1f", sig.rsi)}"
+                }
+                appendLine("   • $metricsLine")
                 appendLine()
             }
 

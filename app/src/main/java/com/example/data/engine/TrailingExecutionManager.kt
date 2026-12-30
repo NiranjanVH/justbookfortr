@@ -12,6 +12,7 @@ import com.example.data.scanner.ScheduledScannerManager
 import com.example.service.BackgroundScanJobService
 import com.example.service.ScheduledScanReceiver
 import com.example.service.TrailingForegroundService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -71,7 +72,7 @@ object TrailingExecutionManager {
         val prefs = AppPreferences(app)
         preferences = prefs
         _isBackgroundEnabled.value = prefs.isBackgroundServiceEnabled
-        val client = ApiClient(prefs.apiKey, prefs.apiSecret)
+        val client = ApiClient(prefs.apiKey, prefs.apiSecret, prefs.proxyUrl)
         apiClient = client
         repository = TradingRepository(client)
     }
@@ -92,11 +93,14 @@ object TrailingExecutionManager {
         _isServiceRunning.value = running
     }
 
-    fun updateApiCredentials(key: String, secret: String) {
+    fun updateApiCredentials(key: String, secret: String, proxyUrl: String = preferences?.proxyUrl ?: ApiClient.DEFAULT_PROXY_URL) {
+        val cleanProxy = proxyUrl.trim().trimEnd('/')
         preferences?.apiKey = key
         preferences?.apiSecret = secret
-        apiClient?.updateCredentials(key, secret)
-        addLog("API credentials updated.", isSuccess = true)
+        preferences?.proxyUrl = cleanProxy
+        apiClient?.updateCredentials(key, secret, cleanProxy)
+        val mode = if (cleanProxy.isBlank()) "Direct (api.coindcx.com)" else "Proxy ($cleanProxy)"
+        addLog("API credentials & connection updated: $mode", isSuccess = true)
     }
 
     fun saveConfig(config: TrailingConfig) {
@@ -142,6 +146,32 @@ object TrailingExecutionManager {
     fun togglePositionAutoSl(plan: TrailingSlPlan, enabled: Boolean) {
         val prefs = preferences ?: return
         val pos = plan.position
+        val config = prefs.getTrailingConfig()
+        val isExcluded = plan.isExcludedFromTrailing ||
+            TrailingSlEngine.isSymbolExcluded(pos.normalizedSymbol, pos.pair, config.excludedSymbols)
+        if (isExcluded) {
+            val key = pos.positionKey
+            prefs.setPositionAutoSlEnabled(key, false)
+            pos.actualPositionId?.let { prefs.setPositionAutoSlEnabled(it, false) }
+            _plans.value = _plans.value.map { p ->
+                if (p.position.positionKey == key || p.position.actualPositionId == pos.actualPositionId) {
+                    p.copy(
+                        isExcludedFromTrailing = true,
+                        isAutoSlEnabled = false,
+                        isSlChangeRecommended = false,
+                        status = com.example.data.model.TrailingStatus.EXCLUDED
+                    )
+                } else {
+                    p
+                }
+            }
+            addLog(
+                "${pos.normalizedSymbol}: Trailing SL skipped (symbol is excluded in Settings).",
+                isSuccess = true
+            )
+            return
+        }
+
         val key = pos.positionKey
         prefs.setPositionAutoSlEnabled(key, enabled)
         pos.actualPositionId?.let { prefs.setPositionAutoSlEnabled(it, enabled) }
@@ -162,16 +192,36 @@ object TrailingExecutionManager {
 
     fun setAllPositionsAutoSl(enabled: Boolean) {
         val prefs = preferences ?: return
+        val config = prefs.getTrailingConfig()
         val currentPlans = _plans.value
-        val keys = currentPlans.map { it.position.positionKey }
+        val eligible = currentPlans.filterNot {
+            it.isExcludedFromTrailing ||
+                TrailingSlEngine.isSymbolExcluded(it.position.normalizedSymbol, it.position.pair, config.excludedSymbols)
+        }
+        val excludedCount = currentPlans.size - eligible.size
+        val keys = eligible.map { it.position.positionKey }
         prefs.setAllPositionsAutoSl(keys, enabled)
-        currentPlans.forEach { p ->
+        eligible.forEach { p ->
             p.position.actualPositionId?.let { prefs.setPositionAutoSlEnabled(it, enabled) }
         }
 
-        _plans.value = currentPlans.map { it.copy(isAutoSlEnabled = enabled) }
+        _plans.value = currentPlans.map { p ->
+            val excluded = p.isExcludedFromTrailing ||
+                TrailingSlEngine.isSymbolExcluded(p.position.normalizedSymbol, p.position.pair, config.excludedSymbols)
+            if (excluded) {
+                p.copy(
+                    isExcludedFromTrailing = true,
+                    isAutoSlEnabled = false,
+                    isSlChangeRecommended = false,
+                    status = com.example.data.model.TrailingStatus.EXCLUDED
+                )
+            } else {
+                p.copy(isAutoSlEnabled = enabled, isExcludedFromTrailing = false)
+            }
+        }
+        val skippedNote = if (excludedCount > 0) " ($excludedCount excluded skipped)" else ""
         addLog(
-            "Auto-Update SL ${if (enabled) "enabled" else "disabled"} for all ${currentPlans.size} position(s).",
+            "Auto-Update SL ${if (enabled) "enabled" else "disabled"} for ${eligible.size} eligible position(s)$skippedNote.",
             isSuccess = true
         )
     }
@@ -179,15 +229,33 @@ object TrailingExecutionManager {
     fun toggleAutoExecuteSl(enabled: Boolean) {
         val prefs = preferences ?: return
         prefs.isAutoExecuteSlEnabled = enabled
+        val config = prefs.getTrailingConfig()
 
         val currentPlans = _plans.value
-        val keys = currentPlans.map { it.position.positionKey }
+        val eligible = currentPlans.filterNot {
+            it.isExcludedFromTrailing ||
+                TrailingSlEngine.isSymbolExcluded(it.position.normalizedSymbol, it.position.pair, config.excludedSymbols)
+        }
+        val keys = eligible.map { it.position.positionKey }
         prefs.setAllPositionsAutoSl(keys, enabled)
-        currentPlans.forEach { p ->
+        eligible.forEach { p ->
             p.position.actualPositionId?.let { prefs.setPositionAutoSlEnabled(it, enabled) }
         }
 
-        _plans.value = currentPlans.map { it.copy(isAutoSlEnabled = enabled) }
+        _plans.value = currentPlans.map { p ->
+            val excluded = p.isExcludedFromTrailing ||
+                TrailingSlEngine.isSymbolExcluded(p.position.normalizedSymbol, p.position.pair, config.excludedSymbols)
+            if (excluded) {
+                p.copy(
+                    isExcludedFromTrailing = true,
+                    isAutoSlEnabled = false,
+                    isSlChangeRecommended = false,
+                    status = com.example.data.model.TrailingStatus.EXCLUDED
+                )
+            } else {
+                p.copy(isAutoSlEnabled = enabled, isExcludedFromTrailing = false)
+            }
+        }
         addLog(
             if (enabled) "Master Auto-Set SL turned ON: Eligible positions will auto-execute without interaction."
             else "Master Auto-Set SL turned OFF: Manual confirmation mode.",
@@ -224,14 +292,8 @@ object TrailingExecutionManager {
                 val config = prefs.getTrailingConfig()
                 val (rawPlans, fetchLog) = repo.checkOpenPositions(config)
 
-                // Map per-position auto-SL preferences
-                val mappedPlans = rawPlans.map { plan ->
-                    val isEnabled = prefs.isPositionAutoSlEnabled(
-                        positionKey = plan.position.positionKey,
-                        defaultIfUnset = config.autoExecuteSl
-                    )
-                    plan.copy(isAutoSlEnabled = isEnabled)
-                }
+                // Map per-position auto-SL preferences & enforce excluded symbol skip list
+                val mappedPlans = applyExcludedAndAutoSlFlags(rawPlans, prefs, config)
 
                 val newLogs = mutableListOf<ActivityLog>()
                 if (isManual || fetchLog.isAlert) {
@@ -239,8 +301,12 @@ object TrailingExecutionManager {
                 }
 
                 var finalPlans = mappedPlans
-                val autoExecutionCandidates = mappedPlans.filter { it.isSlChangeRecommended && it.isAutoSlEnabled }
-                val manualCandidates = mappedPlans.filter { it.isSlChangeRecommended && !it.isAutoSlEnabled }
+                val autoExecutionCandidates = mappedPlans.filter {
+                    !it.isExcludedFromTrailing && it.isSlChangeRecommended && it.isAutoSlEnabled
+                }
+                val manualCandidates = mappedPlans.filter {
+                    !it.isExcludedFromTrailing && it.isSlChangeRecommended && !it.isAutoSlEnabled
+                }
 
                 val shouldExecute = (forceApplySl || config.autoExecuteSl || autoExecutionCandidates.isNotEmpty()) && autoExecutionCandidates.isNotEmpty()
 
@@ -252,13 +318,7 @@ object TrailingExecutionManager {
 
                     // Re-query CoinDCX to get confirmed live SL values
                     val (updatedRawPlans, _) = repo.checkOpenPositions(config)
-                    finalPlans = updatedRawPlans.map { plan ->
-                        val isEnabled = prefs.isPositionAutoSlEnabled(
-                            positionKey = plan.position.positionKey,
-                            defaultIfUnset = config.autoExecuteSl
-                        )
-                        plan.copy(isAutoSlEnabled = isEnabled)
-                    }
+                    finalPlans = applyExcludedAndAutoSlFlags(updatedRawPlans, prefs, config)
                 }
 
                 if (manualCandidates.isNotEmpty() && !isManual) {
@@ -284,6 +344,8 @@ object TrailingExecutionManager {
                     timestamp = nowTime,
                     errorMessage = if (!fetchLog.isSuccess) fetchLog.message else null
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 Log.e(TAG, "Exception during executeSync", e)
                 val errLog = ActivityLog(
@@ -309,20 +371,23 @@ object TrailingExecutionManager {
     suspend fun applySlForPlan(plan: TrailingSlPlan): ActivityLog {
         val repo = repository ?: error("Repository not initialized")
         val prefs = preferences ?: error("Preferences not initialized")
+        val config = prefs.getTrailingConfig()
+        if (TrailingSlEngine.isSymbolExcluded(plan.position.normalizedSymbol, plan.position.pair, config.excludedSymbols)) {
+            val skipLog = ActivityLog(
+                timestamp = formatNow(),
+                message = "${plan.position.normalizedSymbol}: Trailing SL skipped (symbol is excluded in Settings).",
+                isSuccess = true
+            )
+            addLog(skipLog)
+            return skipLog
+        }
 
         val log = repo.applyTrailingSl(plan)
         addLog(log)
 
         // Refresh plans to show confirmed live SL
-        val config = prefs.getTrailingConfig()
         val (updatedPlans, _) = repo.checkOpenPositions(config)
-        _plans.value = updatedPlans.map { p ->
-            val isEnabled = prefs.isPositionAutoSlEnabled(
-                positionKey = p.position.positionKey,
-                defaultIfUnset = config.autoExecuteSl
-            )
-            p.copy(isAutoSlEnabled = isEnabled)
-        }
+        _plans.value = applyExcludedAndAutoSlFlags(updatedPlans, prefs, config)
 
         return log
     }
@@ -330,24 +395,47 @@ object TrailingExecutionManager {
     suspend fun applySlForAllRecommended(): List<ActivityLog> {
         val repo = repository ?: error("Repository not initialized")
         val prefs = preferences ?: error("Preferences not initialized")
+        val config = prefs.getTrailingConfig()
         val currentPlans = _plans.value
-        val recommended = currentPlans.filter { it.isSlChangeRecommended }
+        val recommended = currentPlans.filter { !it.isExcludedFromTrailing && it.isSlChangeRecommended }
 
         val executionLogs = repo.applyTrailingSlToAll(recommended)
         executionLogs.forEach { addLog(it) }
 
         // Refresh plans
-        val config = prefs.getTrailingConfig()
         val (updatedPlans, _) = repo.checkOpenPositions(config)
-        _plans.value = updatedPlans.map { p ->
-            val isEnabled = prefs.isPositionAutoSlEnabled(
-                positionKey = p.position.positionKey,
-                defaultIfUnset = config.autoExecuteSl
-            )
-            p.copy(isAutoSlEnabled = isEnabled)
-        }
+        _plans.value = applyExcludedAndAutoSlFlags(updatedPlans, prefs, config)
 
         return executionLogs
+    }
+
+    private fun applyExcludedAndAutoSlFlags(
+        rawPlans: List<TrailingSlPlan>,
+        prefs: AppPreferences,
+        config: TrailingConfig
+    ): List<TrailingSlPlan> {
+        return rawPlans.map { plan ->
+            val excluded = TrailingSlEngine.isSymbolExcluded(
+                positionSymbol = plan.position.normalizedSymbol,
+                positionPair = plan.position.pair,
+                excludedSymbols = config.excludedSymbols
+            )
+            if (excluded) {
+                plan.copy(
+                    isExcludedFromTrailing = true,
+                    isAutoSlEnabled = false,
+                    isSlChangeRecommended = false,
+                    updateReason = "Skipped (excluded in Settings)",
+                    status = com.example.data.model.TrailingStatus.EXCLUDED
+                )
+            } else {
+                val isEnabled = prefs.isPositionAutoSlEnabled(
+                    positionKey = plan.position.positionKey,
+                    defaultIfUnset = config.autoExecuteSl
+                )
+                plan.copy(isAutoSlEnabled = isEnabled, isExcludedFromTrailing = false)
+            }
+        }
     }
 
     fun addLog(message: String, isSuccess: Boolean = true, isAlert: Boolean = false) {

@@ -33,26 +33,33 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -61,16 +68,23 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TimePickerDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,15 +93,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.scanner.BlackoutWindow
 import com.example.data.scanner.DmiSignalSetup
 import com.example.data.scanner.ScanTargetMode
 import com.example.data.scanner.ScannerUiState
@@ -139,9 +155,22 @@ fun DmiScannerScreen(
     val showScheduleSettings by viewModel.showScheduleSettings.collectAsState()
     val isTestingTelegram by viewModel.isTestingTelegram.collectAsState()
     val telegramTestMessage by viewModel.telegramTestMessage.collectAsState()
+    val isPlacingOrder by viewModel.isPlacingOrder.collectAsState()
+    val orderFeedback by viewModel.orderFeedback.collectAsState()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var resumeTick by remember { mutableIntStateOf(0) }
+    var showBlackoutPicker by remember { mutableStateOf(false) }
+    var orderDialogSignal by remember { mutableStateOf<DmiSignalSetup?>(null) }
+
+    LaunchedEffect(orderFeedback) {
+        val fb = orderFeedback ?: return@LaunchedEffect
+        Toast.makeText(context, fb.second, Toast.LENGTH_LONG).show()
+        if (fb.first) {
+            orderDialogSignal = null
+        }
+        viewModel.clearOrderFeedback()
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -153,8 +182,8 @@ fun DmiScannerScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val needsExactAlarm = remember(resumeTick, isBackgroundEnabled) {
-        if (!isBackgroundEnabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+    val needsExactAlarm = remember(resumeTick, isBackgroundEnabled, scheduledConfig.autoScan15mEnabled) {
+        if (!isBackgroundEnabled || !scheduledConfig.autoScan15mEnabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             false
         } else {
             val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
@@ -162,8 +191,8 @@ fun DmiScannerScreen(
         }
     }
 
-    val needsBatteryUnrestricted = remember(resumeTick, isBackgroundEnabled) {
-        if (!isBackgroundEnabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+    val needsBatteryUnrestricted = remember(resumeTick, isBackgroundEnabled, scheduledConfig.autoScan15mEnabled) {
+        if (!isBackgroundEnabled || !scheduledConfig.autoScan15mEnabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             false
         } else {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -171,23 +200,48 @@ fun DmiScannerScreen(
         }
     }
 
-    val filteredSignals = remember(uiState.signals, uiState.selectedTimeframeFilter, uiState.selectedSignalFilter) {
+    val filteredSignals = remember(uiState.signals, uiState.selectedSignalFilter, uiState.config.blockedSymbols) {
+        val blocked = uiState.config.blockedSymbols
         uiState.signals.filter { signal ->
-            val matchesTf = when (uiState.selectedTimeframeFilter) {
-                "4h" -> signal.timeframe.contains("4h", ignoreCase = true)
-                "1d" -> signal.timeframe.contains("1d", ignoreCase = true)
-                "1h" -> signal.timeframe.contains("1h", ignoreCase = true)
-                "CONFLUENCE" -> signal.isConfluence
-                else -> true
-            }
-            val matchesSignal = when (uiState.selectedSignalFilter) {
+            val isBlocked = blocked.isNotEmpty() && com.example.data.engine.TrailingSlEngine.isSymbolExcluded(
+                positionSymbol = signal.symbol,
+                positionPair = signal.coinDcxPair,
+                excludedSymbols = blocked
+            )
+            if (isBlocked) return@filter false
+            when (uiState.selectedSignalFilter) {
                 "LONG" -> signal.isBullish
                 "SHORT" -> !signal.isBullish
-                "SUPER$" -> signal.isSuperTrend
+                "TC" -> signal.signalCode.contains("TC") || signal.dmiStatus.contains("CROSS")
+                "KS" -> signal.signalCode.contains("KS") || signal.dmiStatus.contains("KISS")
                 else -> true
             }
-            matchesTf && matchesSignal
         }
+    }
+
+    if (showBlackoutPicker) {
+        BlackoutWindowPickerDialog(
+            onDismiss = { showBlackoutPicker = false },
+            onAdd = { fh, fm, th, tm ->
+                viewModel.addBlackoutWindow(fh, fm, th, tm)
+                showBlackoutPicker = false
+                Toast.makeText(
+                    context,
+                    "No-scan slot added: ${BlackoutWindow.formatShort12Hour(fh, fm)} – ${BlackoutWindow.formatShort12Hour(th, tm)}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        )
+    }
+
+    orderDialogSignal?.let { signal ->
+        PlaceOrderDialog(
+            signal = signal,
+            isPlacing = isPlacingOrder,
+            onDismiss = { if (!isPlacingOrder) orderDialogSignal = null },
+            onSelectLimit = { viewModel.placeQuickInrOrder(signal, isLimit = true) },
+            onSelectMarket = { viewModel.placeQuickInrOrder(signal, isLimit = false) }
+        )
     }
 
     if (showScheduleSettings) {
@@ -211,14 +265,19 @@ fun DmiScannerScreen(
                     topSymbolsCount = newScan.topSymbolsCount,
                     topGainersCount = newScan.topGainersCount,
                     topLosersCount = newScan.topLosersCount,
-                    requireConfluence = newScan.requireMultiTimeframeConfluence,
+                    requireConfluence = false,
                     adxMin = newScan.adxMin,
                     scanIntervalSeconds = newScan.scanIntervalSeconds,
                     extraAdxEnabled = newScan.extraAdxEnabled,
                     extraAdxDelta1 = newScan.extraAdxDelta1,
                     extraAdxDelta2 = newScan.extraAdxDelta2,
                     extraAdxRequireBothCandles = newScan.extraAdxRequireBothCandles,
-                    extraAdxAsStrictFilter = newScan.extraAdxAsStrictFilter
+                    extraAdxAsStrictFilter = newScan.extraAdxAsStrictFilter,
+                    v2UsePercentAtr = newScan.v2UsePercentAtr,
+                    v2AtrPctMin = newScan.v2AtrPctMin,
+                    v2AtrDiffPctMin = newScan.v2AtrDiffPctMin,
+                    v2TpPercent = newScan.v2TpPercent,
+                    blockedSymbols = newScan.blockedSymbols
                 )
                 viewModel.setShowScheduleSettings(false)
                 Toast.makeText(context, "Scanner settings saved", Toast.LENGTH_SHORT).show()
@@ -229,11 +288,10 @@ fun DmiScannerScreen(
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp),
-        contentPadding = PaddingValues(vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 12.dp),
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Single Unified Live DMI Scanner Card
         item {
             ScannerControlCard(
                 uiState = uiState,
@@ -265,23 +323,28 @@ fun DmiScannerScreen(
                 },
                 onStartScan = { viewModel.startScan() },
                 onStopScan = { viewModel.stopScan() },
-                onSelectTargetMode = { viewModel.setScanTargetMode(it) },
-                onToggleAutoScan = { viewModel.toggleAutoScan(it) },
+                onToggleTargetMode = { viewModel.toggleScanTargetMode(it) },
+                onUpdateCounts = { gain, lose, vol, tp ->
+                    viewModel.updateFilterCountsAndParams(
+                        topGainersCount = gain,
+                        topLosersCount = lose,
+                        topVolumeCount = vol,
+                        tpPercent = tp
+                    )
+                },
+                onToggleAuto15m = { viewModel.toggleAutoScan15m(it) },
+                onAddBlackoutClick = { showBlackoutPicker = true },
+                onToggleBlackout = { id, en -> viewModel.toggleBlackoutWindow(id, en) },
+                onRemoveBlackout = { id -> viewModel.removeBlackoutWindow(id) },
                 onToggleSoundAlert = { viewModel.toggleSoundAlert(it) },
-                onToggleConfluence = { viewModel.toggleMultiTimeframeConfluence(it) },
-                onSetTimeframePair = { viewModel.setTimeframes(it) },
-                onToggleTimeframe = { viewModel.toggleTimeframeSelection(it) },
-                onToggleExtraAdx = { viewModel.toggleExtraAdx(it) },
+                onTestSoundAlert = { viewModel.testSoundAlert() },
                 onSendPendingTelegram = { viewModel.sendPendingTelegramNow() },
                 onClearPendingTelegram = { viewModel.clearPendingTelegram() }
             )
         }
 
-        // Filter and Action Bar
         item {
             ScannerFilterBar(
-                selectedTf = uiState.selectedTimeframeFilter,
-                onSelectTf = { viewModel.setTimeframeFilter(it) },
                 selectedSignal = uiState.selectedSignalFilter,
                 onSelectSignal = { viewModel.setSignalFilter(it) },
                 totalCount = uiState.signals.size,
@@ -291,7 +354,6 @@ fun DmiScannerScreen(
             )
         }
 
-        // Signals List
         if (filteredSignals.isEmpty()) {
             item {
                 EmptyScannerState(
@@ -303,13 +365,14 @@ fun DmiScannerScreen(
             items(filteredSignals, key = { "${it.symbol}_${it.timeframe}_${it.id}" }) { signal ->
                 DmiSignalCard(
                     signal = signal,
-                    onCopySignal = { copySignalToClipboard(context, signal) }
+                    onCopySignal = { copySignalToClipboard(context, signal) },
+                    onPlaceOrder = { orderDialogSignal = signal }
                 )
             }
         }
 
         item {
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
         }
     }
 }
@@ -327,16 +390,38 @@ fun ScannerControlCard(
     onOpenBatterySettings: () -> Unit,
     onStartScan: () -> Unit,
     onStopScan: () -> Unit,
-    onSelectTargetMode: (ScanTargetMode) -> Unit,
-    onToggleAutoScan: (Boolean) -> Unit,
+    onToggleTargetMode: (ScanTargetMode) -> Unit,
+    onUpdateCounts: (gain: Int, lose: Int, vol: Int, tp: Double) -> Unit,
+    onToggleAuto15m: (Boolean) -> Unit,
+    onAddBlackoutClick: () -> Unit,
+    onToggleBlackout: (String, Boolean) -> Unit,
+    onRemoveBlackout: (String) -> Unit,
     onToggleSoundAlert: (Boolean) -> Unit,
-    onToggleConfluence: (Boolean) -> Unit,
-    onSetTimeframePair: (List<String>) -> Unit,
-    onToggleTimeframe: (String) -> Unit,
-    onToggleExtraAdx: (Boolean) -> Unit,
+    onTestSoundAlert: () -> Unit,
     onSendPendingTelegram: () -> Unit,
     onClearPendingTelegram: () -> Unit
 ) {
+    var showParamsEditor by remember { mutableStateOf(false) }
+    var gainInput by remember(uiState.config.topGainersCount) { mutableStateOf(uiState.config.topGainersCount.toString()) }
+    var loseInput by remember(uiState.config.topLosersCount) { mutableStateOf(uiState.config.topLosersCount.toString()) }
+    var volInput by remember(uiState.config.topSymbolsCount) { mutableStateOf(uiState.config.topSymbolsCount.toString()) }
+    var tpInput by remember(uiState.config.v2TpPercent) { mutableStateOf(uiState.config.v2TpPercent.toString()) }
+
+    val isScanning = uiState.isScanning || scheduledStatus.isRunning
+    val inBlackout = scheduledStatus.isInBlackoutNow && scheduledConfig.autoScan15mEnabled
+    val badgeText = when {
+        isScanning -> "Scanning"
+        inBlackout -> "Blackout"
+        scheduledConfig.autoScan15mEnabled -> "Auto"
+        else -> "Manual"
+    }
+    val badgeColor = when {
+        isScanning -> CyanAccent
+        inBlackout -> AmberGold
+        scheduledConfig.autoScan15mEnabled -> EmeraldNeon
+        else -> TextTertiaryDark
+    }
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -348,216 +433,174 @@ fun ScannerControlCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            // Header & Live Status Pill
+            // Row 1: Title + Auto toggle (:02/:17/:32/:47 IST)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Bolt,
-                        contentDescription = "DMI Scanner",
+                        contentDescription = null,
                         tint = CyanAccent,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "15m V2 Auto",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimaryDark,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = badgeColor.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.5f))
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    color = badgeColor,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                         Text(
-                            text = "Live DMI Scanner",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = TextPrimaryDark,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = if (uiState.activeCoinDcxCount > 0) {
-                                "CoinDCX Futures (${uiState.activeCoinDcxCount}) • ADX > ${uiState.config.adxMin.toInt()}"
-                            } else {
-                                "CoinDCX Futures 24h • ADX > ${uiState.config.adxMin.toInt()}"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
+                            text = ":02/:17/:32/:47 IST • Next: ${scheduledStatus.nextScheduledTimeIst}",
                             color = TextSecondaryDark,
-                            fontSize = 10.sp
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (uiState.isScanning) CyanAccent.copy(alpha = 0.14f) else SurfaceVariantDark,
-                    border = BorderStroke(1.dp, if (uiState.isScanning) CyanAccent.copy(alpha = 0.5f) else CardBorderDark)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (uiState.isScanning) CyanAccent else TextTertiaryDark)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = if (uiState.isScanning) "Scanning" else "Idle",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (uiState.isScanning) CyanAccent else TextSecondaryDark,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 10.sp
-                        )
-                    }
-                }
-            }
-
-            // Target Mode Multi-Select Switcher (CoinDCX Futures 24h Change / Volume)
-            val activeModes = uiState.config.effectiveTargetModes
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                val isGain = activeModes.contains(ScanTargetMode.TOP_GAINERS)
-                FilterChip(
-                    selected = isGain,
-                    onClick = { onSelectTargetMode(ScanTargetMode.TOP_GAINERS) },
-                    label = { Text("Top ${uiState.config.topGainersCount} Gain", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = if (isGain) Icons.Default.Check else Icons.Default.ArrowUpward,
-                            contentDescription = null,
-                            tint = if (isGain) CyanAccent else TextTertiaryDark,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    },
-                    colors = calmScannerChipColors(),
-                    border = BorderStroke(1.dp, if (isGain) CyanAccent else CardBorderDark)
-                )
-
-                val isLose = activeModes.contains(ScanTargetMode.TOP_LOSERS)
-                FilterChip(
-                    selected = isLose,
-                    onClick = { onSelectTargetMode(ScanTargetMode.TOP_LOSERS) },
-                    label = { Text("Top ${uiState.config.topLosersCount} Lose", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = if (isLose) Icons.Default.Check else Icons.Default.ArrowDownward,
-                            contentDescription = null,
-                            tint = if (isLose) CyanAccent else TextTertiaryDark,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    },
-                    colors = calmScannerChipColors(),
-                    border = BorderStroke(1.dp, if (isLose) CyanAccent else CardBorderDark)
-                )
-
-                val isVol = activeModes.contains(ScanTargetMode.TOP_VOLUME)
-                FilterChip(
-                    selected = isVol,
-                    onClick = { onSelectTargetMode(ScanTargetMode.TOP_VOLUME) },
-                    label = { Text("Top ${uiState.config.topSymbolsCount} Vol", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
-                    leadingIcon = if (isVol) {
-                        { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(12.dp)) }
-                    } else null,
-                    colors = calmScannerChipColors(),
-                    border = BorderStroke(1.dp, if (isVol) CyanAccent else CardBorderDark)
-                )
-
-                val isLowVol = activeModes.contains(ScanTargetMode.LOW_VOLUME)
-                FilterChip(
-                    selected = isLowVol,
-                    onClick = { onSelectTargetMode(ScanTargetMode.LOW_VOLUME) },
-                    label = { Text("Low ${uiState.config.topSymbolsCount} Vol", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
-                    leadingIcon = if (isLowVol) {
-                        { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(12.dp)) }
-                    } else null,
-                    colors = calmScannerChipColors(),
-                    border = BorderStroke(1.dp, if (isLowVol) CyanAccent else CardBorderDark)
-                )
-
-                val isAll = activeModes.contains(ScanTargetMode.ALL_FUTURES)
-                FilterChip(
-                    selected = isAll,
-                    onClick = { onSelectTargetMode(ScanTargetMode.ALL_FUTURES) },
-                    label = { Text("All", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
-                    leadingIcon = if (isAll) {
-                        { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(12.dp)) }
-                    } else null,
-                    colors = calmScannerChipColors(),
-                    border = BorderStroke(1.dp, if (isAll) CyanAccent else CardBorderDark)
-                )
-            }
-
-            HorizontalDivider(color = CardBorderDark, thickness = 1.dp)
-
-            // Dual-TF Confluence & Timeframes
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Layers,
-                        contentDescription = null,
-                        tint = if (uiState.config.requireMultiTimeframeConfluence) CyanAccent else TextTertiaryDark,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (uiState.config.requireMultiTimeframeConfluence) "Dual-TF Confluence" else "Any Active Timeframe",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextPrimaryDark,
-                        fontWeight = FontWeight.SemiBold
-                    )
                 }
 
                 Switch(
-                    checked = uiState.config.requireMultiTimeframeConfluence,
-                    onCheckedChange = { onToggleConfluence(it) },
-                    colors = calmScannerSwitchColors()
+                    checked = scheduledConfig.autoScan15mEnabled,
+                    onCheckedChange = onToggleAuto15m,
+                    colors = calmScannerSwitchColors(),
+                    modifier = Modifier.testTag("auto_15m_switch")
                 )
             }
 
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+            // Row 2: Constant Multi-Select Coin Filters (Gain, Lose, Vol) + Tune button
+            val activeModes = uiState.config.effectiveTargetModes
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                val is4h1d = uiState.config.timeframes.contains("4h") && uiState.config.timeframes.contains("1d") && uiState.config.timeframes.size == 2
-                FilterChip(
-                    selected = is4h1d,
-                    onClick = { onSetTimeframePair(listOf("4h", "1d")) },
-                    label = { Text("4h+1d", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
-                    colors = calmScannerChipColors(),
-                    border = BorderStroke(1.dp, if (is4h1d) CyanAccent else CardBorderDark)
-                )
-
-                val is1h4h = uiState.config.timeframes.contains("1h") && uiState.config.timeframes.contains("4h") && uiState.config.timeframes.size == 2
-                FilterChip(
-                    selected = is1h4h,
-                    onClick = { onSetTimeframePair(listOf("1h", "4h")) },
-                    label = { Text("1h+4h", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
-                    colors = calmScannerChipColors(),
-                    border = BorderStroke(1.dp, if (is1h4h) CyanAccent else CardBorderDark)
-                )
-
-                listOf("15m", "1h", "4h", "1d").forEach { tf ->
-                    val isSelected = uiState.config.timeframes.contains(tf)
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val isGain = activeModes.contains(ScanTargetMode.TOP_GAINERS)
                     FilterChip(
-                        selected = isSelected,
-                        onClick = { onToggleTimeframe(tf) },
-                        label = { Text(tf.uppercase(), fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
-                        leadingIcon = if (isSelected) {
+                        selected = isGain,
+                        onClick = { onToggleTargetMode(ScanTargetMode.TOP_GAINERS) },
+                        label = { Text("Gain ${uiState.config.topGainersCount}", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = if (isGain) {
                             { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(11.dp)) }
                         } else null,
                         colors = calmScannerChipColors(),
-                        border = BorderStroke(1.dp, if (isSelected) CyanAccent else CardBorderDark)
+                        border = BorderStroke(1.dp, if (isGain) CyanAccent else CardBorderDark),
+                        modifier = Modifier.testTag("chip_gain")
+                    )
+
+                    val isLose = activeModes.contains(ScanTargetMode.TOP_LOSERS)
+                    FilterChip(
+                        selected = isLose,
+                        onClick = { onToggleTargetMode(ScanTargetMode.TOP_LOSERS) },
+                        label = { Text("Lose ${uiState.config.topLosersCount}", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = if (isLose) {
+                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(11.dp)) }
+                        } else null,
+                        colors = calmScannerChipColors(),
+                        border = BorderStroke(1.dp, if (isLose) CyanAccent else CardBorderDark),
+                        modifier = Modifier.testTag("chip_lose")
+                    )
+
+                    val isVol = activeModes.contains(ScanTargetMode.TOP_VOLUME)
+                    FilterChip(
+                        selected = isVol,
+                        onClick = { onToggleTargetMode(ScanTargetMode.TOP_VOLUME) },
+                        label = { Text("Vol ${uiState.config.topSymbolsCount}", fontSize = 10.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = if (isVol) {
+                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(11.dp)) }
+                        } else null,
+                        colors = calmScannerChipColors(),
+                        border = BorderStroke(1.dp, if (isVol) CyanAccent else CardBorderDark),
+                        modifier = Modifier.testTag("chip_vol")
+                    )
+                }
+
+                IconButton(
+                    onClick = { showParamsEditor = !showParamsEditor },
+                    modifier = Modifier.testTag("toggle_params_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "Edit Gain/Lose/Vol/TP",
+                        tint = if (showParamsEditor) CyanAccent else TextSecondaryDark,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
 
-            // Extra ADX + Auto-Loop + Sound Row
+            // Expandable compact parameter editor (Gain/Lose/Vol counts + TP%)
+            AnimatedVisibility(visible = showParamsEditor) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = SurfaceVariantDark.copy(alpha = 0.7f),
+                    border = BorderStroke(1.dp, CardBorderDark),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CompactNumField("G", gainInput, { gainInput = it }, Modifier.weight(1f))
+                        CompactNumField("L", loseInput, { loseInput = it }, Modifier.weight(1f))
+                        CompactNumField("Vol", volInput, { volInput = it }, Modifier.weight(1f))
+                        CompactNumField("TP%", tpInput, { tpInput = it }, Modifier.weight(1f), isDecimal = true)
+                        TextButton(
+                            onClick = {
+                                onUpdateCounts(
+                                    gainInput.toIntOrNull() ?: uiState.config.topGainersCount,
+                                    loseInput.toIntOrNull() ?: uiState.config.topLosersCount,
+                                    volInput.toIntOrNull() ?: uiState.config.topSymbolsCount,
+                                    tpInput.toDoubleOrNull() ?: uiState.config.v2TpPercent
+                                )
+                                showParamsEditor = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.heightIn(min = 40.dp).testTag("apply_params_button")
+                        ) {
+                            Text("Set", color = CyanAccent, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = CardBorderDark.copy(alpha = 0.6f), thickness = 1.dp)
+
+            // Row 3: Compact No-Scan Blackout Windows with clock picker
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -565,69 +608,92 @@ fun ScannerControlCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { onToggleExtraAdx(!uiState.config.extraAdxEnabled) }
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Speed,
+                        imageVector = Icons.Default.Schedule,
                         contentDescription = null,
-                        tint = if (uiState.config.extraAdxEnabled) CyanAccent else TextTertiaryDark,
-                        modifier = Modifier.size(14.dp)
+                        tint = if (scheduledConfig.blackoutWindows.any { it.isEnabled }) AmberGold else TextTertiaryDark,
+                        modifier = Modifier.size(13.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (uiState.config.extraAdxEnabled) "ADX+ On" else "ADX+ Off",
-                        fontSize = 11.sp,
-                        color = if (uiState.config.extraAdxEnabled) CyanAccent else TextTertiaryDark,
+                        text = if (scheduledConfig.blackoutWindows.isEmpty()) "No-Scan Slots: None" else "No-Scan (IST):",
+                        color = TextSecondaryDark,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { onToggleAutoScan(!uiState.config.isAutoScanEnabled) }
+                TextButton(
+                    onClick = onAddBlackoutClick,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .heightIn(min = 36.dp)
+                        .testTag("add_blackout_button")
                 ) {
-                    Text(
-                        text = "Loop ${uiState.config.scanIntervalSeconds}s",
-                        fontSize = 11.sp,
-                        color = if (uiState.config.isAutoScanEnabled) CyanAccent else TextSecondaryDark,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Switch(
-                        checked = uiState.config.isAutoScanEnabled,
-                        onCheckedChange = { onToggleAutoScan(it) },
-                        colors = calmScannerSwitchColors()
-                    )
+                    Icon(Icons.Default.Add, contentDescription = null, tint = CyanAccent, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text("Slot", color = CyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 }
+            }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { onToggleSoundAlert(!uiState.config.isSoundAlertEnabled) }
+            if (scheduledConfig.blackoutWindows.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = "Beep",
-                        fontSize = 11.sp,
-                        color = if (uiState.config.isSoundAlertEnabled) CyanAccent else TextSecondaryDark,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Switch(
-                        checked = uiState.config.isSoundAlertEnabled,
-                        onCheckedChange = { onToggleSoundAlert(it) },
-                        colors = calmScannerSwitchColors()
-                    )
+                    scheduledConfig.blackoutWindows.forEach { win ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (win.isEnabled) AmberGold.copy(alpha = 0.14f) else ObsidianDark,
+                            border = BorderStroke(
+                                1.dp,
+                                if (win.isEnabled) AmberGold.copy(alpha = 0.55f) else CardBorderDark
+                            ),
+                            modifier = Modifier.clickable { onToggleBlackout(win.id, !win.isEnabled) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 7.dp, end = 3.dp, top = 3.dp, bottom = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = win.formattedRange,
+                                    color = if (win.isEnabled) AmberGold else TextTertiaryDark,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .clickable { onRemoveBlackout(win.id) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove slot",
+                                        tint = TextTertiaryDark,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
             // Progress bar when scanning
             AnimatedVisibility(visible = uiState.isScanning) {
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     LinearProgressIndicator(
                         progress = { uiState.currentProgress },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(3.dp)),
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp)),
                         color = CyanAccent,
                         trackColor = SurfaceVariantDark
                     )
@@ -636,200 +702,299 @@ fun ScannerControlCard(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Scanning: ${uiState.currentScanningSymbol}",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = uiState.currentScanningSymbol,
                             color = CyanAccent,
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp
+                            fontSize = 9.sp
                         )
                         Text(
                             text = "${uiState.scannedCount}/${uiState.totalSymbolsToScan}",
-                            style = MaterialTheme.typography.labelSmall,
                             color = TextSecondaryDark,
-                            fontSize = 10.sp
+                            fontSize = 9.sp
                         )
                     }
                 }
             }
 
-            // Status message
-            Text(
-                text = uiState.statusMessage,
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSecondaryDark,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp
-            )
-
-            // Subtle single-line Schedule & Telegram status integrated inside the scanner card
-            val activeRules = scheduledConfig.activeRules
-            if ((scheduledConfig.isEnabled && activeRules.isNotEmpty()) || scheduledStatus.pendingSignals.isNotEmpty()) {
+            // Compact BG permission prompt if needed
+            if (isBackgroundEnabled && scheduledConfig.autoScan15mEnabled && (needsExactAlarm || needsBatteryUnrestricted)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(SurfaceVariantDark.copy(alpha = 0.7f))
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(AmberGold.copy(alpha = 0.1f))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Schedule,
-                            contentDescription = null,
-                            tint = TextTertiaryDark,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        val schedSummary = if (scheduledConfig.isEnabled && activeRules.isNotEmpty()) {
-                            "Next: ${scheduledStatus.nextScheduledTimeIst} • TG ${scheduledStatus.pendingSignals.size}/${scheduledConfig.minSignalsToSend}"
-                        } else {
-                            "TG Queued: ${scheduledStatus.pendingSignals.size}/${scheduledConfig.minSignalsToSend}"
+                    Text("BG Permission:", color = AmberGold, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (needsExactAlarm) {
+                            Text(
+                                text = "Alarms",
+                                color = CyanAccent,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clickable { onOpenExactAlarmSettings() }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
                         }
-                        Text(
-                            text = schedSummary,
-                            color = TextSecondaryDark,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    if (scheduledStatus.pendingSignals.isNotEmpty()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                            TextButton(
-                                onClick = onSendPendingTelegram,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        if (needsBatteryUnrestricted) {
+                            Text(
+                                text = "Battery",
+                                color = CyanAccent,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
                                 modifier = Modifier
-                                    .height(26.dp)
-                                    .testTag("send_telegram_now_button")
-                            ) {
-                                Text("Send", color = CyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            }
-                            TextButton(
-                                onClick = onClearPendingTelegram,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .height(26.dp)
-                                    .testTag("clear_telegram_queue_button")
-                            ) {
-                                Text("Clear", color = TextTertiaryDark, fontSize = 10.sp)
-                            }
+                                    .clickable { onOpenBatterySettings() }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            )
                         }
                     }
                 }
             }
 
-            if (isBackgroundEnabled && (needsExactAlarm || needsBatteryUnrestricted)) {
+            // Compact action row: Scan Now (manual trigger) + Beep toggle + TG queue pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (uiState.isScanning) {
+                    Button(
+                        onClick = onStopScan,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp)
+                            .testTag("stop_scan_button"),
+                        colors = ButtonDefaults.buttonColors(containerColor = CoralRed),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Stop", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.sp)
+                    }
+                } else {
+                    Button(
+                        onClick = onStartScan,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp)
+                            .testTag("start_scan_button"),
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = "Scan Now", tint = ObsidianDark, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Scan Now", fontWeight = FontWeight.Bold, color = ObsidianDark, fontSize = 12.sp)
+                    }
+                }
+
+                if (scheduledStatus.pendingSignals.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = onSendPendingTelegram,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .heightIn(min = 42.dp)
+                            .testTag("send_telegram_now_button")
+                    ) {
+                        Text("TG (${scheduledStatus.pendingSignals.size})", color = CyanAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    IconButton(
+                        onClick = onClearPendingTelegram,
+                        modifier = Modifier.testTag("clear_telegram_queue_button")
+                    ) {
+                        Icon(Icons.Default.DeleteOutline, contentDescription = "Clear TG queue", tint = TextTertiaryDark, modifier = Modifier.size(18.dp))
+                    }
+                }
+
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = AmberGold.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.45f)),
-                    modifier = Modifier.fillMaxWidth()
+                    color = if (uiState.config.isSoundAlertEnabled) CyanAccent.copy(alpha = 0.16f) else SurfaceVariantDark,
+                    border = BorderStroke(
+                        1.dp,
+                        if (uiState.config.isSoundAlertEnabled) CyanAccent.copy(alpha = 0.65f) else CardBorderDark
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable { onToggleSoundAlert(!uiState.config.isSoundAlertEnabled) }
+                        .testTag("toggle_beep_button")
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Text(
-                            text = "Allow BG after close:",
-                            color = AmberGold,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold
+                        Icon(
+                            imageVector = if (uiState.config.isSoundAlertEnabled) Icons.Default.NotificationsActive else Icons.Default.NotificationsOff,
+                            contentDescription = if (uiState.config.isSoundAlertEnabled) "Beep ON" else "Beep OFF",
+                            tint = if (uiState.config.isSoundAlertEnabled) CyanAccent else TextTertiaryDark,
+                            modifier = Modifier.size(13.dp)
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (needsExactAlarm) {
-                                TextButton(
-                                    onClick = onOpenExactAlarmSettings,
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                    modifier = Modifier
-                                        .height(26.dp)
-                                        .testTag("allow_exact_alarms_button")
-                                ) {
-                                    Text("Exact Alarms", color = CyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                            if (needsBatteryUnrestricted) {
-                                TextButton(
-                                    onClick = onOpenBatterySettings,
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                    modifier = Modifier
-                                        .height(26.dp)
-                                        .testTag("unrestrict_battery_button")
-                                ) {
-                                    Text("Battery", color = CyanAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
+                        Text(
+                            text = if (uiState.config.isSoundAlertEnabled) "Beep ON" else "Beep OFF",
+                            color = if (uiState.config.isSoundAlertEnabled) CyanAccent else TextSecondaryDark,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = SurfaceVariantDark,
+                    border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onTestSoundAlert)
+                        .testTag("dmi_test_beep_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VolumeUp,
+                            contentDescription = "Test 3-beep sound",
+                            tint = CyanAccent,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Test",
+                            color = CyanAccent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
 
-            // Primary Scan Button (calm CyanAccent, crisp single line)
-            val buttonLabel = "Scan " + ScanTargetMode.summarize(
-                modes = uiState.config.effectiveTargetModes,
-                topGainersCount = uiState.config.topGainersCount,
-                topLosersCount = uiState.config.topLosersCount,
-                topVolumeCount = uiState.config.topSymbolsCount
+            // Compact 1-line status footer
+            val statusText = if (scheduledStatus.isRunning) scheduledStatus.statusMessage else uiState.statusMessage
+            Text(
+                text = statusText,
+                color = TextTertiaryDark,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            val tfSuffix = if (uiState.config.requireMultiTimeframeConfluence) {
-                " (${uiState.config.timeframes.joinToString("+")})"
-            } else {
-                ""
-            }
-
-            if (uiState.isScanning) {
-                Button(
-                    onClick = onStopScan,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("stop_scan_button"),
-                    colors = ButtonDefaults.buttonColors(containerColor = CoralRed),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Stop Scanning", fontWeight = FontWeight.Bold, color = Color.White)
-                }
-            } else {
-                Button(
-                    onClick = onStartScan,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("start_scan_button"),
-                    colors = ButtonDefaults.buttonColors(containerColor = CyanAccent),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = "Scan", tint = ObsidianDark, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "$buttonLabel$tfSuffix",
-                        fontWeight = FontWeight.Bold,
-                        color = ObsidianDark,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
         }
     }
+}
+
+@Composable
+private fun CompactNumField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    isDecimal: Boolean = false
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label, fontSize = 9.sp) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (isDecimal) KeyboardType.Decimal else KeyboardType.Number
+        ),
+        textStyle = MaterialTheme.typography.labelSmall.copy(
+            fontFamily = FontFamily.Monospace,
+            color = TextPrimaryDark,
+            fontSize = 11.sp
+        ),
+        modifier = modifier
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BlackoutWindowPickerDialog(
+    onDismiss: () -> Unit,
+    onAdd: (fromHour: Int, fromMinute: Int, toHour: Int, toMinute: Int) -> Unit
+) {
+    var step by remember { mutableIntStateOf(0) } // 0 = From, 1 = To
+    val fromState = rememberTimePickerState(initialHour = 23, initialMinute = 0, is24Hour = false)
+    val toState = rememberTimePickerState(initialHour = 6, initialMinute = 0, is24Hour = false)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = {
+            Text(
+                text = if (step == 0) "No-Scan Start (IST)" else "No-Scan End (IST)",
+                color = TextPrimaryDark,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
+        text = {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (step == 0) {
+                        "Pick start time when auto-scan pauses"
+                    } else {
+                        "From ${BlackoutWindow.formatShort12Hour(fromState.hour, fromState.minute)} until..."
+                    },
+                    color = TextSecondaryDark,
+                    fontSize = 11.sp
+                )
+                TimePicker(
+                    state = if (step == 0) fromState else toState,
+                    colors = TimePickerDefaults.colors(
+                        clockDialColor = SurfaceVariantDark,
+                        selectorColor = CyanAccent,
+                        timeSelectorSelectedContainerColor = CyanAccent.copy(alpha = 0.2f),
+                        timeSelectorSelectedContentColor = CyanAccent,
+                        timeSelectorUnselectedContainerColor = ObsidianDark,
+                        timeSelectorUnselectedContentColor = TextSecondaryDark,
+                        periodSelectorSelectedContainerColor = CyanAccent.copy(alpha = 0.2f),
+                        periodSelectorSelectedContentColor = CyanAccent
+                    )
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (step == 0) {
+                        step = 1
+                    } else {
+                        onAdd(fromState.hour, fromState.minute, toState.hour, toState.minute)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = CyanAccent)
+            ) {
+                Text(
+                    text = if (step == 0) "Next" else "Add Slot",
+                    color = ObsidianDark,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = {
+                if (step == 1) step = 0 else onDismiss()
+            }) {
+                Text(if (step == 1) "Back" else "Cancel", color = TextSecondaryDark)
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ScannerFilterBar(
-    selectedTf: String,
-    onSelectTf: (String) -> Unit,
     selectedSignal: String,
     onSelectSignal: (String) -> Unit,
     totalCount: Int,
@@ -839,7 +1004,7 @@ fun ScannerFilterBar(
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -848,35 +1013,35 @@ fun ScannerFilterBar(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "Discovered Signals",
-                    style = MaterialTheme.typography.titleMedium,
+                    text = "Signals",
+                    style = MaterialTheme.typography.titleSmall,
                     color = TextPrimaryDark,
                     fontWeight = FontWeight.Bold
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = SurfaceVariantDark,
                     border = BorderStroke(1.dp, CardBorderDark)
                 ) {
                     Text(
-                        text = "$filteredCount / $totalCount",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = "$filteredCount/$totalCount",
+                        style = MaterialTheme.typography.labelSmall,
                         color = CyanAccent,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
                     )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (totalCount > 0) {
+            if (totalCount > 0) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     IconButton(onClick = onExportCsv) {
                         Icon(
                             imageVector = Icons.Default.Share,
-                            contentDescription = "Export CSV / Share",
+                            contentDescription = "Export CSV",
                             tint = TextSecondaryDark,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                     IconButton(onClick = onClearSignals) {
@@ -884,35 +1049,28 @@ fun ScannerFilterBar(
                             imageVector = Icons.Default.DeleteOutline,
                             contentDescription = "Clear Signals",
                             tint = TextTertiaryDark,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
             }
         }
 
-        // Filter chips: Timeframe & Direction
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            listOf("ALL", "CONFLUENCE", "4h", "1d", "1h").forEach { tf ->
-                val isSelected = selectedTf.equals(tf, ignoreCase = true)
-                FilterChip(
-                    selected = isSelected,
-                    onClick = { onSelectTf(tf) },
-                    label = { Text(if (tf == "ALL") "ALL" else tf.uppercase(), fontSize = 11.sp) },
-                    colors = calmScannerChipColors(),
-                    border = BorderStroke(1.dp, if (isSelected) CyanAccent else CardBorderDark)
-                )
-            }
-
-            listOf("ALL", "LONG", "SHORT", "SUPER$").forEach { filter ->
+            listOf("ALL", "LONG", "SHORT", "TC", "KS").forEach { filter ->
                 val isSelected = selectedSignal.equals(filter, ignoreCase = true)
+                val label = when (filter) {
+                    "TC" -> "Cross"
+                    "KS" -> "Kiss"
+                    else -> filter
+                }
                 FilterChip(
                     selected = isSelected,
                     onClick = { onSelectSignal(filter) },
-                    label = { Text(filter, fontSize = 11.sp) },
+                    label = { Text(label, fontSize = 10.sp) },
                     colors = calmScannerChipColors(),
                     border = BorderStroke(1.dp, if (isSelected) CyanAccent else CardBorderDark)
                 )
@@ -924,356 +1082,315 @@ fun ScannerFilterBar(
 @Composable
 fun DmiSignalCard(
     signal: DmiSignalSetup,
-    onCopySignal: () -> Unit
+    onCopySignal: () -> Unit,
+    onPlaceOrder: () -> Unit
 ) {
     val isBullish = signal.isBullish
-    val isSuper = signal.isSuperTrend
-    val isConfluence = signal.isConfluence
-
     val directionColor = if (isBullish) EmeraldNeon else CoralRed
     val statusBg = if (isBullish) EmeraldDark.copy(alpha = 0.35f) else CoralRed.copy(alpha = 0.14f)
+
+    val entryPrice = signal.effectiveEntryPrice
+    val slPrice = signal.effectiveSlPrice
+    val tpPrice = signal.tpPrice
+    val anchorTitle = if (signal.anchorLabel.isNotBlank()) {
+        "${signal.anchorLabel} (${String.format(Locale.US, "%+.2f%%", signal.anchorDiffPct)})"
+    } else {
+        "Entry"
+    }
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("signal_card_${signal.symbol}"),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-        border = BorderStroke(1.dp, if (isConfluence) CyanAccent.copy(alpha = 0.45f) else CardBorderDark)
+        border = BorderStroke(1.dp, CardBorderDark)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Header: Symbol, Timeframe, 24h % Change, Signal Badge
+            // Header row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Icon(
                         imageVector = if (isBullish) Icons.Default.TrendingUp else Icons.Default.TrendingDown,
                         contentDescription = signal.signalType,
                         tint = directionColor,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = signal.symbol,
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.titleSmall,
                                 color = TextPrimaryDark,
                                 fontWeight = FontWeight.Bold
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = SurfaceVariantDark,
-                                border = BorderStroke(1.dp, CardBorderDark)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (isConfluence) {
-                                        Icon(
-                                            imageVector = Icons.Default.Layers,
-                                            contentDescription = null,
-                                            tint = CyanAccent,
-                                            modifier = Modifier.size(11.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(3.dp))
-                                    }
-                                    Text(
-                                        text = signal.timeframe.uppercase(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CyanAccent,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "15M",
+                                color = CyanAccent,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                             if (signal.dayChangePercent != 0.0) {
-                                Spacer(modifier = Modifier.width(4.dp))
-                                val isPositive = signal.dayChangePercent > 0
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = SurfaceVariantDark,
-                                    border = BorderStroke(1.dp, CardBorderDark)
-                                ) {
-                                    Text(
-                                        text = String.format(Locale.US, "%+.1f%%", signal.dayChangePercent),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isPositive) EmeraldNeon else CoralRed,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 10.sp,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                    )
-                                }
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = String.format(Locale.US, "%+.1f%%", signal.dayChangePercent),
+                                    color = if (signal.dayChangePercent > 0) EmeraldNeon else CoralRed,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                         Text(
                             text = buildString {
-                                if (signal.coinDcxPair.isNotBlank()) {
-                                    append("${signal.coinDcxPair} • ")
+                                if (signal.candleTimeIst.isNotBlank()) {
+                                    append(signal.candleTimeIst)
+                                } else {
+                                    append("${signal.timestampIst} IST")
                                 }
-                                append("${signal.timestampIst} (IST)")
+                                if (signal.sourceLabel.isNotBlank()) {
+                                    append(" • ${signal.sourceLabel}")
+                                }
                             },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextTertiaryDark
+                            color = TextTertiaryDark,
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        if (signal.sourceLabel.isNotBlank()) {
-                            Text(
-                                text = signal.sourceLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = CyanAccent.copy(alpha = 0.85f),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
                     }
                 }
 
-                // Signal Pill
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(8.dp),
                     color = statusBg,
                     border = BorderStroke(1.dp, directionColor.copy(alpha = 0.6f))
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (isSuper) {
-                            Icon(
-                                imageVector = Icons.Default.Bolt,
-                                contentDescription = "Super Trend",
-                                tint = directionColor,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                        }
-                        Text(
-                            text = signal.dmiStatus,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = directionColor,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    Text(
+                        text = signal.displayBadge,
+                        color = directionColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
                 }
             }
 
-            HorizontalDivider(color = CardBorderDark.copy(alpha = 0.5f), thickness = 1.dp)
-
-            // Metrics Grid: Price & DMI Stop Loss
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+            // Entry / Swing SL / Target strip
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = ObsidianDark.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, CardBorderDark)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "Current Price", style = MaterialTheme.typography.labelSmall, color = TextTertiaryDark)
-                    Text(
-                        text = formatPrice(signal.currentPrice),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = TextPrimaryDark,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = "DMI Candle SL", style = MaterialTheme.typography.labelSmall, color = TextTertiaryDark)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1.1f)) {
+                        Text(text = anchorTitle, color = CyanAccent, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            text = formatPrice(signal.sl),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = CoralRed,
+                            text = formatPrice(entryPrice),
+                            color = TextPrimaryDark,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = String.format(Locale.US, "(%.1f%%)", signal.slDistancePercent),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = CoralRed
-                        )
                     }
-                }
-            }
-
-            // Limit Entry (EMA) / TP / SL Strip
-            if (signal.entryEma > 0.0) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = ObsidianDark.copy(alpha = 0.7f),
-                    border = BorderStroke(1.dp, CardBorderDark)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Entry (EMA ${signal.emaPeriod})",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = CyanAccent,
-                                fontSize = 10.sp
-                            )
-                            Text(
-                                text = formatPrice(signal.entryEma),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextPrimaryDark,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Target (TP)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = EmeraldNeon,
-                                fontSize = 10.sp
-                            )
-                            Text(
-                                text = formatPrice(signal.tpPrice),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = EmeraldNeon,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Signal SL",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = CoralRed,
-                                fontSize = 10.sp
-                            )
-                            Text(
-                                text = formatPrice(signal.calculatedSlPrice),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = CoralRed,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Timeframe breakdown
-            if (signal.timeframeDetails.isNotEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = SurfaceVariantDark.copy(alpha = 0.6f),
-                    border = BorderStroke(1.dp, CardBorderDark)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "Swing SL", color = CoralRed, fontSize = 9.sp)
                         Text(
-                            text = if (signal.isConfluence) "Multi-Timeframe Breakdown:" else "Technical Metrics:",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextTertiaryDark,
+                            text = if (slPrice > 0.0) formatPrice(slPrice) else "NA",
+                            color = CoralRed,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp
+                            fontFamily = FontFamily.Monospace
                         )
-
-                        signal.timeframeDetails.forEach { detail ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(4.dp),
-                                    color = ObsidianDark,
-                                    border = BorderStroke(1.dp, CardBorderDark)
-                                ) {
-                                    Text(
-                                        text = detail.timeframe.uppercase(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CyanAccent,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 10.sp,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-
-                                Text(
-                                    text = "RSI: ${String.format(Locale.US, "%.1f", detail.rsi)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TextPrimaryDark,
-                                    fontFamily = FontFamily.Monospace
-                                )
-
-                                Text(
-                                    text = "ADX: ${String.format(Locale.US, "%.1f", detail.adx)} (+DI: ${String.format(Locale.US, "%.0f", detail.plusDi)})",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TextSecondaryDark,
-                                    fontFamily = FontFamily.Monospace
-                                )
-
-                                Text(
-                                    text = detail.dmiStatus,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (detail.dmiStatus.startsWith("BULL")) EmeraldNeon else CoralRed,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "Target (TP)", color = EmeraldNeon, fontSize = 9.sp)
+                        Text(
+                            text = if (tpPrice > 0.0) formatPrice(tpPrice) else "NA",
+                            color = EmeraldNeon,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
                     }
                 }
             }
 
-            // Action Row: Acceleration Delta info & Copy button
+            // Compact metrics + Copy + Manual Place Order button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (signal.adxDelta1 != 0.0) {
-                    Text(
-                        text = "ADX Δ1: +${String.format(Locale.US, "%.2f", signal.adxDelta1)}${if (signal.adxDelta2 != 0.0) " | Δ2: +${String.format(Locale.US, "%.2f", signal.adxDelta2)}" else ""}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (signal.extraAdxMatched) CyanAccent else TextTertiaryDark,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp
-                    )
-                } else {
-                    Spacer(modifier = Modifier.width(1.dp))
-                }
+                Text(
+                    text = "Live ${formatPrice(signal.currentPrice)} | ADX ${String.format(Locale.US, "%.1f", signal.adx)} | +DI ${String.format(Locale.US, "%.0f", signal.plusDi)}/-DI ${String.format(Locale.US, "%.0f", signal.minusDi)} | ATR ${String.format(Locale.US, "%.2f%%", signal.atrPct)}",
+                    color = TextSecondaryDark,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
 
-                OutlinedButton(
-                    onClick = onCopySignal,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, CardBorderDark),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                Spacer(modifier = Modifier.width(6.dp))
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.ContentCopy,
-                        contentDescription = "Copy Signal",
-                        tint = TextSecondaryDark,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "Copy",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondaryDark
-                    )
+                    IconButton(
+                        onClick = onCopySignal,
+                        modifier = Modifier.testTag("copy_signal_${signal.symbol}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "Copy Signal",
+                            tint = TextSecondaryDark,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+
+                    Button(
+                        onClick = onPlaceOrder,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = directionColor.copy(alpha = 0.2f),
+                            contentColor = directionColor
+                        ),
+                        border = BorderStroke(1.dp, directionColor.copy(alpha = 0.65f)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .testTag("place_order_button_${signal.symbol}")
+                    ) {
+                        Icon(Icons.Default.ShoppingCart, contentDescription = null, modifier = Modifier.size(12.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Order", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+fun PlaceOrderDialog(
+    signal: DmiSignalSetup,
+    isPlacing: Boolean,
+    onDismiss: () -> Unit,
+    onSelectLimit: () -> Unit,
+    onSelectMarket: () -> Unit
+) {
+    val sideColor = if (signal.isBullish) EmeraldNeon else CoralRed
+    val sideLabel = if (signal.isBullish) "LONG" else "SHORT"
+    val entryLabel = if (signal.effectiveEntryPrice > 0.0) formatPrice(signal.effectiveEntryPrice) else "—"
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = if (signal.isBullish) Icons.Default.TrendingUp else Icons.Default.TrendingDown,
+                    contentDescription = null,
+                    tint = sideColor,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column {
+                    Text(
+                        text = "${signal.symbol} • $sideLabel",
+                        color = TextPrimaryDark,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = "₹100 (or 100% wallet) • 25x • INR • Limit: $entryLabel",
+                        color = TextTertiaryDark,
+                        fontSize = 10.sp
+                    )
+                }
+            }
+        },
+        text = {
+            if (isPlacing) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = CyanAccent
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Placing order…", color = TextSecondaryDark, fontSize = 12.sp)
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onSelectLimit,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CyanAccent.copy(alpha = 0.2f),
+                            contentColor = CyanAccent
+                        ),
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("quick_order_limit_button")
+                    ) {
+                        Text("Limit Order", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    Button(
+                        onClick = onSelectMarket,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = sideColor,
+                            contentColor = ObsidianDark
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("quick_order_market_button")
+                    ) {
+                        Text("Market Order", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {}
+    )
 }
 
 @Composable
@@ -1284,62 +1401,44 @@ fun EmptyScannerState(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        shape = RoundedCornerShape(14.dp),
+            .padding(vertical = 4.dp),
+        shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         border = BorderStroke(1.dp, CardBorderDark)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
                 imageVector = Icons.Default.GraphicEq,
                 contentDescription = null,
                 tint = CyanAccent,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(20.dp)
             )
-
             Text(
-                text = if (uiState.isScanning) "Scanning CoinDCX Futures..." else "No Active Breakout Setups",
+                text = if (uiState.isScanning) "Scanning 15m V2..." else "No 15m V2 Signals",
                 style = MaterialTheme.typography.titleSmall,
                 color = TextPrimaryDark,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Auto runs at :02, :17, :32, :47 IST (+TC / -TC / +KS / -KS).",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondaryDark,
                 textAlign = TextAlign.Center
             )
-
-            val modeDesc = ScanTargetMode.summarize(
-                modes = uiState.config.effectiveTargetModes,
-                topGainersCount = uiState.config.topGainersCount,
-                topLosersCount = uiState.config.topLosersCount,
-                topVolumeCount = uiState.config.topSymbolsCount
-            )
-
-            val tfDesc = if (uiState.config.requireMultiTimeframeConfluence && uiState.config.timeframes.size >= 2) {
-                "Confluence [${uiState.config.timeframes.joinToString(" + ")}]"
-            } else {
-                "[${uiState.config.timeframes.joinToString(", ")}]"
-            }
-
-            Text(
-                text = "Targeting $modeDesc ($tfDesc) with ADX > ${uiState.config.adxMin.toInt()} and RSI filter (20 - 85).",
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondaryDark,
-                textAlign = TextAlign.Center,
-                lineHeight = 16.sp
-            )
-
             if (!uiState.isScanning) {
                 Button(
                     onClick = onStartScan,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = CyanAccent),
-                    modifier = Modifier.heightIn(min = 48.dp)
+                    modifier = Modifier.heightIn(min = 42.dp)
                 ) {
-                    Text("Start Scan Now", color = ObsidianDark, fontWeight = FontWeight.Bold)
+                    Text("Scan Now", color = ObsidianDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
         }
@@ -1349,47 +1448,25 @@ fun EmptyScannerState(
 private fun copySignalToClipboard(context: Context, signal: DmiSignalSetup) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     val text = buildString {
-        appendLine("⚡ COINDCX FUTURES DMI SIGNAL ⚡")
+        appendLine("⚡ 15m V2 SIGNAL [${signal.displayBadge}]")
         appendLine("Symbol: ${signal.symbol}${if (signal.coinDcxPair.isNotBlank()) " (${signal.coinDcxPair})" else ""}")
-        if (signal.sourceLabel.isNotBlank()) {
-            appendLine("Source: ${signal.sourceLabel}")
-        }
-        appendLine("Timeframe: ${signal.timeframe}")
-        appendLine("Status: ${signal.dmiStatus} (${signal.signalType})")
-        appendLine("Current Price: ${formatPrice(signal.currentPrice)}")
-        if (signal.entryEma > 0.0) {
-            appendLine("Limit Entry (EMA ${signal.emaPeriod}): ${formatPrice(signal.entryEma)}")
-            appendLine("Take Profit (TP): ${formatPrice(signal.tpPrice)}")
-            appendLine("Signal SL: ${formatPrice(signal.calculatedSlPrice)}")
-        }
-        appendLine("DMI Candle SL: ${formatPrice(signal.sl)} (${String.format(Locale.US, "%.2f", signal.slDistancePercent)}%)")
-        appendLine("RSI: ${String.format(Locale.US, "%.2f", signal.rsi)}")
-        appendLine("ADX: ${String.format(Locale.US, "%.1f", signal.adx)} (+DI: ${String.format(Locale.US, "%.1f", signal.plusDi)}, -DI: ${String.format(Locale.US, "%.1f", signal.minusDi)})")
-        if (signal.adxDelta1 != 0.0) {
-            appendLine("ADX Velocity: Δ1=+${String.format(Locale.US, "%.2f", signal.adxDelta1)}${if (signal.adxDelta2 != 0.0) ", Δ2=+${String.format(Locale.US, "%.2f", signal.adxDelta2)}" else ""}")
-        }
-        if (signal.dayChangePercent != 0.0) {
-            appendLine("24h % Change: ${String.format(Locale.US, "%+.2f%%", signal.dayChangePercent)}")
-        }
-        if (signal.timeframeDetails.size > 1) {
-            appendLine("--- Timeframe Details ---")
-            signal.timeframeDetails.forEach { detail ->
-                appendLine("${detail.timeframe.uppercase()}: RSI ${String.format(Locale.US, "%.1f", detail.rsi)} | ADX ${String.format(Locale.US, "%.1f", detail.adx)} | ${detail.dmiStatus}")
-            }
-        }
-        appendLine("Time: ${signal.timestampIst} IST")
+        appendLine("Side: ${signal.signalType} (${signal.dmiStatus})")
+        if (signal.candleTimeIst.isNotBlank()) appendLine("Candle: ${signal.candleTimeIst}")
+        appendLine("Entry (${signal.anchorLabel.ifBlank { "Anchor" }}): ${formatPrice(signal.effectiveEntryPrice)}")
+        appendLine("Swing SL: ${if (signal.effectiveSlPrice > 0.0) formatPrice(signal.effectiveSlPrice) else "NA"}")
+        appendLine("Target (TP): ${if (signal.tpPrice > 0.0) formatPrice(signal.tpPrice) else "NA"}")
+        appendLine("Live: ${formatPrice(signal.currentPrice)} | ADX: ${String.format(Locale.US, "%.1f", signal.adx)} | +DI: ${String.format(Locale.US, "%.1f", signal.plusDi)} -DI: ${String.format(Locale.US, "%.1f", signal.minusDi)} | ATR: ${String.format(Locale.US, "%.2f%%", signal.atrPct)}")
     }
-    val clip = ClipData.newPlainText("DMI Breakout Signal", text)
-    clipboard.setPrimaryClip(clip)
-    Toast.makeText(context, "Setup copied for ${signal.symbol}", Toast.LENGTH_SHORT).show()
+    clipboard.setPrimaryClip(ClipData.newPlainText("V2 Signal", text))
+    Toast.makeText(context, "Copied ${signal.symbol}", Toast.LENGTH_SHORT).show()
 }
 
 private fun exportSignalsToCsv(context: Context, signals: List<DmiSignalSetup>) {
     if (signals.isEmpty()) return
     val csv = buildString {
-        appendLine("Symbol,CoinDCXPair,Source,Timeframe,Status,Signal,Price,LimitEntryEMA,EmaPeriod,TP,SignalSL,DmiCandleSL,SLDistancePercent,RSI,ADX,ADXDelta1,ADXDelta2,DayChangePercent,TimeIST")
+        appendLine("Symbol,Pair,Code,Status,Side,Anchor,Entry,SwingSL,TP,Live,ADX,PlusDI,MinusDI,ATRPct,DayChangePct,CandleTimeIST")
         signals.forEach { s ->
-            appendLine("${s.symbol},${s.coinDcxPair},${s.sourceLabel},${s.timeframe},${s.dmiStatus},${s.signalType},${s.currentPrice},${s.entryEma},${s.emaPeriod},${s.tpPrice},${s.calculatedSlPrice},${s.sl},${s.slDistancePercent},${s.rsi},${s.adx},${s.adxDelta1},${s.adxDelta2},${s.dayChangePercent},${s.timestampIst}")
+            appendLine("${s.symbol},${s.coinDcxPair},${s.signalCode},${s.dmiStatus},${s.signalType},${s.anchorLabel},${s.effectiveEntryPrice},${s.effectiveSlPrice},${s.tpPrice},${s.currentPrice},${s.adx},${s.plusDi},${s.minusDi},${s.atrPct},${s.dayChangePercent},${s.candleTimeIst}")
         }
     }
     val sendIntent = Intent().apply {
@@ -1397,7 +1474,7 @@ private fun exportSignalsToCsv(context: Context, signals: List<DmiSignalSetup>) 
         putExtra(Intent.EXTRA_TEXT, csv)
         type = "text/plain"
     }
-    context.startActivity(Intent.createChooser(sendIntent, "Export DMI Signals CSV"))
+    context.startActivity(Intent.createChooser(sendIntent, "Export 15m V2 Signals CSV"))
 }
 
 private fun formatPrice(price: Double): String {

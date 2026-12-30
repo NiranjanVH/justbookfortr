@@ -20,6 +20,7 @@ data class AnuUiState(
     val isLoading: Boolean = false,
     val apiKey: String = "",
     val apiSecret: String = "",
+    val proxyUrl: String = AppPreferences.DEFAULT_PROXY_URL,
     val config: TrailingConfig = TrailingConfig(),
     val isAutoTrailing: Boolean = false,
     val selectedCurrencyFilter: String = "ALL",
@@ -76,6 +77,7 @@ class AnuViewModel(application: Application) : AndroidViewModel(application) {
         AnuUiState(
             apiKey = preferences.apiKey,
             apiSecret = preferences.apiSecret,
+            proxyUrl = preferences.proxyUrl,
             config = preferences.getTrailingConfig(),
             isAutoTrailing = preferences.isBackgroundServiceEnabled
         )
@@ -254,13 +256,15 @@ class AnuViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(showSettingsDialog = show) }
     }
 
-    fun saveApiCredentials(key: String, secret: String) {
-        TrailingExecutionManager.updateApiCredentials(key, secret)
+    fun saveApiCredentials(key: String, secret: String, proxyUrl: String = _uiState.value.proxyUrl) {
+        val cleanProxy = proxyUrl.trim().trimEnd('/')
+        TrailingExecutionManager.updateApiCredentials(key, secret, cleanProxy)
         _uiState.update {
             it.copy(
                 apiKey = key,
                 apiSecret = secret,
-                snackbarMessage = "API Credentials saved successfully!"
+                proxyUrl = cleanProxy,
+                snackbarMessage = "API Credentials & connection saved!"
             )
         }
         checkAndSyncPositions(autoApplySl = false)
